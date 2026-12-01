@@ -41,22 +41,23 @@ static void doKnock(int count) {
     }
 }
 
+// Báo kết quả một lệnh quay: thành công → event kèm vị trí; thất bại → ERROR, và
+// engine đang khóa thì luôn là MOTION_FAULT (Pi phải dừng hẳn), ngược lại `failCode`.
+static void reportMotion(bool ok, const char* okEvent, ErrCode failCode) {
+    if (ok) pushResponse(okEvent, motionPosition());
+    else    pushResponse("ERROR", motionFaulted() ? ERR_MOTION_FAULT : failCode);
+}
+
+static void reportHome(bool ok) { reportMotion(ok, "READY", ERR_HOME_FAILED); }
+
 // Closed-loop hoàn toàn: ISR phanh trên cạnh IR thật của đúng cảm biến đích.
 // Rác Thủy tinh là trường hợp hợp lệ mà ống KHÔNG quay — ngăn xả chính là HOME.
 static void doRotate(int target) {
     if (target < WASTE_PLASTIC || target > WASTE_METAL) {
-        pushResponse("ERROR", 1);   // 1 = INVALID_CMD
+        pushResponse("ERROR", ERR_INVALID_CMD);
         return;
     }
-    if (motionRotateTo(target)) pushResponse("ROTATE_DONE", motionPosition());
-    else if (motionFaulted())   pushResponse("ERROR", 3);   // 3 = MOTION_FAULT
-    else                        pushResponse("ERROR", 0);   // 0 = MOTOR_TIMEOUT
-}
-
-static void reportHome(bool ok) {
-    if (ok)                   pushResponse("READY", motionPosition());
-    else if (motionFaulted()) pushResponse("ERROR", 3);
-    else                      pushResponse("ERROR", 2);   // 2 = HOME_FAILED
+    reportMotion(motionRotateTo(target), "ROTATE_DONE", ERR_MOTOR_TIMEOUT);
 }
 
 // Xả rác rồi TỰ ĐƯA ỐNG VỀ HOME (Thủy tinh). Pi nhận DISCHARGE_DONE rồi đợi READY
@@ -76,11 +77,67 @@ static void doGoHome() {
     reportHome(motionGoHome());
 }
 
+// ---------------------------------------------------------------------------
+// Nút điều khiển tay: DỪNG KHẨN / quay CW / quay CCW (xem config.h).
+// Nút chưa lắp = chân INPUT_PULLUP luôn HIGH = không bao giờ kích hoạt.
+// ---------------------------------------------------------------------------
+struct Button { uint8_t pin; uint32_t lowSince; };
+static Button btnStop = { PIN_BTN_STOP,    0 };
+static Button btnCw   = { PIN_BTN_JOG_CW,  0 };
+static Button btnCcw  = { PIN_BTN_JOG_CCW, 0 };
+
+// Đang bấm = LOW liên tục ≥ BTN_DEBOUNCE_MS. Nhả thì nhận ngay (dừng là chiều an toàn).
+static bool btnHeld(Button& b) {
+    if (digitalRead(b.pin) != LOW) { b.lowSince = 0; return false; }
+    const uint32_t now = millis();
+    if (b.lowSince == 0) b.lowSince = now ? now : 1;
+    return now - b.lowSince >= BTN_DEBOUNCE_MS;
+}
+
+// Đăng ký cho motion.cpp: được gọi mỗi ~1-2ms trong MỌI lúc motor đang quay/dò.
+static bool stopPressed() { return btnHeld(btnStop); }
+
+// Giữ nút = quay, thả = dừng. KHÔNG dùng IR, KHÔNG có trần xoắn — chỉ để tháo
+// xoắn dây khi FAULT hoặc nắn ống bằng tay. Tự dừng khi: thả nút, bấm DỪNG, hoặc
+// quá MOTOR_JOG_MAX_MS. Không tự quay thêm sau khi thả (không có chuyển động bất ngờ).
+static void doJog(int dir, Button& btn) {
+    Serial.printf("[JOG] %s — giu nut de quay, tha de dung.\n", dir == MOTOR_DIR_CW ? "CW" : "CCW");
+    motionJogStart(dir);
+    const uint32_t t0 = millis();
+    while (btnHeld(btn) && !btnHeld(btnStop) && millis() - t0 < MOTOR_JOG_MAX_MS)
+        vTaskDelay(pdMS_TO_TICKS(5));
+    motionJogStop();
+
+    // Chờ NHẢ HẾT nút trước khi nhận thao tác mới: nút kẹt/chập GND thì máy đứng
+    // yên (an toàn) chứ không tự jog lặp lại.
+    while (digitalRead(btnCw.pin) == LOW || digitalRead(btnCcw.pin) == LOW ||
+           digitalRead(btnStop.pin) == LOW)
+        vTaskDelay(pdMS_TO_TICKS(MANUAL_POLL_MS));
+
+    // Sau jog vị trí là CHƯA BIẾT. Đang FAULT mà ống nằm đúng trên Thủy tinh →
+    // coi như đã tháo xoắn: mở khóa và báo READY (Pi chỉ gỡ chốt phía nó khi thấy
+    // READY). Ngoài ra KHÔNG tự quay — lệnh ROTATE/HOME kế tiếp sẽ tự dò vị trí.
+    if (motionFaulted() && motionUnlockIfAtHome()) reportHome(motionGoHome());
+}
+
+// Gọi khi Core 1 rảnh. DỪNG ưu tiên hơn jog; bấm cả hai nút quay = bỏ qua.
+static void pollManualButtons() {
+    const bool cw  = btnHeld(btnCw);
+    const bool ccw = btnHeld(btnCcw);
+    if (btnHeld(btnStop) || cw == ccw) return;
+    doJog(cw ? MOTOR_DIR_CW : MOTOR_DIR_CCW, cw ? btnCw : btnCcw);
+}
+
 void taskRealtime(void* pvParameters) {
     ESP32PWM::allocateTimer(0);
     ESP32PWM::allocateTimer(1);
 
+    pinMode(PIN_BTN_STOP,    INPUT_PULLUP);
+    pinMode(PIN_BTN_JOG_CW,  INPUT_PULLUP);
+    pinMode(PIN_BTN_JOG_CCW, INPUT_PULLUP);
+
     motionBegin();      // LEDC motor + pinMode/ISR cho 4 chân IR + đọc vị trí đầu
+    motionSetAbortPoll(stopPressed);   // nút DỪNG hủy mọi lệnh quay, kể cả boot-home
 
     servoKnock.setPeriodHertz(50);
     servoKnock.attach(PIN_SERVO_KNOCK, SERVO_MIN_US, SERVO_MAX_US);
@@ -96,12 +153,15 @@ void taskRealtime(void* pvParameters) {
 
     Command_t cmd;
     for (;;) {
-        if (xQueueReceive(commandQueue, &cmd, portMAX_DELAY) == pdTRUE) {
+        // Có timeout để rảnh thì quét nút tay; có lệnh thì xử lý như cũ.
+        if (xQueueReceive(commandQueue, &cmd, pdMS_TO_TICKS(MANUAL_POLL_MS)) == pdTRUE) {
             if      (strcmp(cmd.cmd, "KNOCK")     == 0) doKnock(cmd.param);
             else if (strcmp(cmd.cmd, "ROTATE")    == 0) doRotate(cmd.param);
             else if (strcmp(cmd.cmd, "DISCHARGE") == 0) doDischarge();
             else if (strcmp(cmd.cmd, "HOME")      == 0) doGoHome();
-            else                                        pushResponse("ERROR", 1);
+            else                                        pushResponse("ERROR", ERR_INVALID_CMD);
+        } else {
+            pollManualButtons();
         }
     }
 }

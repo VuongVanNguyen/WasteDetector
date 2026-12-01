@@ -1,64 +1,3 @@
-// ============================================================================
-// motion — engine quay ống: GA25-370 qua DRV8871 + 4x TCRT5000
-//          HOME = CẢM BIẾN THỦY TINH
-// ============================================================================
-//
-//     Kim loại ─── Giấy ─── THỦY TINH ─── Nhựa  ░░ vùng cấm ░░
-//       +180°      +90°     0° (HOME)     −90°
-//       idx 0      idx 1       idx 2      idx 3
-//                 <──── CW ────   ── CCW ──>
-//
-// (1) DỪNG TRÊN CẠNH IR. ISR chỉ ghi sự kiện (station, thời điểm) vào hàng đợi
-//     vòng; task đọc mỗi 1ms và phanh. Cạnh lặp của cảm biến vừa rời bị bỏ qua
-//     (LM393 không có hysteresis, rung tại rìa tấm phản quang).
-//
-// (2) THỨ TỰ. Mỗi cạnh phải là station SỐNG kế tiếp trên đường đi. Cạnh lạ →
-//     phanh ngay (sai chiều / cảm biến lệch), ống chỉ kịp đi tối đa 90°.
-//
-// (3) IR HỎNG → CANH GIỜ. Engine luôn đo tFirst (khởi động → station kề) và
-//     tMid (cạnh → cạnh) cho từng chiều, lưu NVS. Cảm biến bị đánh dấu chết:
-//       - nằm giữa đường: bỏ qua, chờ cạnh station sau nó (cửa sổ 2 đoạn).
-//       - là đích: phanh theo giờ, tính từ cạnh SỐNG ngay trước nó. Đích là
-//         đầu mút (Kim loại/Nhựa) thì phanh sớm (MOTION_ENDPOINT_PCT).
-//     Không bao giờ canh giờ hai đoạn liên tiếp. Tối đa MỘT cảm biến chết;
-//     cái thứ hai → FAULT.
-//
-// (4) PHÁT HIỆN IR CHẾT — không có encoder nên "ống kẹt" và "IR chết" trông
-//     giống nhau (cạnh không tới). Phân biệt bằng bằng chứng:
-//       a. Lỡ cạnh giữa đường, nhưng cạnh station SAU nó tới đúng giờ → ống
-//          vẫn quay, cảm biến kia chết.
-//       b. Lỡ cạnh ĐÍCH → phanh, LÙI về cảm biến vừa đi qua và đo thời gian.
-//          Lùi lâu (≥ MOTION_PROBE_MIN_PCT × t90) = ống đã đi quá chỗ đích
-//          → đích chết, đánh dấu rồi quay lại bằng canh giờ. Lùi nhanh = ống
-//          bị kẹt giữa đường → báo lỗi. Lùi luôn là chiều an toàn (về phía
-//          đoạn vừa đi qua, không bao giờ sâu thêm vào vùng cấm).
-//       c. Cảm biến xuất phát vẫn báo CÓ VẬT khi ống đã tới station kế → kẹt
-//          ở mức thấp (chập / bụi) → đánh dấu chết.
-//     Cảm biến đã đánh dấu chết mà lại lên cạnh đúng chỗ → tự gỡ đánh dấu.
-//
-// (5) NVS — gợi ý vị trí qua lần mất điện. Một cảm biến KHÔNG cho biết độ
-//     xoắn: Nhựa ở −90° và Nhựa ở +270° (đã lố qua Kim loại, xuyên vùng cấm)
-//     trông y hệt nhau. NVS nhớ "lần cuối ống đứng ở đâu / đang đi từ đâu tới
-//     đâu" để phân xử:
-//       - Dò mặc định theo CW. Ngoại lệ: NVS nói ống ở phía Kim loại (bị ngắt
-//         khi đang đi TỚI hoặc đang đi TỪ Kim loại, hoặc lần cuối đứng ở Kim
-//         loại) → dò CCW.
-//       - Dò CW mà gặp Nhựa trước tiên = ống đi ra từ vùng cấm. Chỉ chấp nhận
-//         khi NVS nói ống đang ở phía Nhựa. Tương tự dò CCW gặp Kim loại.
-//       - Boot thấy ngay Nhựa trong khi NVS nói phía Kim loại (hoặc ngược lại)
-//         → FAULT, không đoán.
-//     Thủy tinh luôn được chấp nhận: đó là lối khôi phục "quay tay về Thủy
-//     tinh rồi reset".
-//     Chỉ GHI NVS KHI MOTOR ĐỨNG YÊN: lúc ghi flash, cache tắt trên cả hai core,
-//     ISR GPIO (không nằm trong IRAM) bị hoãn và task không phanh kịp.
-//
-// (6) DỪNG KHẨN. Hàm abortPoll được gọi mỗi 1-2ms ở MỌI vòng chờ có motor chạy.
-//     Đã bấm thì cả chuỗi thao tác (vd. quay → về HOME) bị hủy tới hết lệnh
-//     ngoài cùng.
-//
-// Bảng chân lý DRV8871: IN1=PWM/IN2=0 chiều A | IN1=0/IN2=PWM chiều B |
-// cả hai max = PHANH | cả hai 0 = THẢ TRÔI.
-
 #include <Arduino.h>
 #include <Preferences.h>
 #include "esp_timer.h"
@@ -73,28 +12,34 @@ static const bool IR_ACTIVE_LOW = true;
 
 #define IDX_NONE     (-1)
 #define IDX_METAL    0
-#define IDX_PAPER    1
 #define IDX_GLASS    2
 #define IDX_PLASTIC  3
 
-// Thứ tự VẬT LÝ quanh ống — nguồn sự thật duy nhất. Đổi thứ tự lắp: sửa 3 mảng này.
-static constexpr int STATION_POS[STATION_COUNT]       = { WASTE_METAL, WASTE_PAPER, WASTE_GLASS, WASTE_PLASTIC };
-static constexpr int STATION_TWIST_DEG[STATION_COUNT] = { +180, +90, 0, -90 };
-static constexpr int STATION_PIN[STATION_COUNT]       = { PIN_IR_METAL, PIN_IR_PAPER, PIN_IR_GLASS, PIN_IR_PLASTIC };
+// Thứ tự VẬT LÝ quanh ống — nguồn sự thật duy nhất. Đổi thứ tự lắp: sửa bảng này.
+// pos = mã loại rác, twistDeg = độ xoắn dây có dấu (gốc tại HOME), pin = chân IR.
+struct Station { int pos; int twistDeg; int pin; };
+static constexpr Station STATION[STATION_COUNT] = {
+    { WASTE_METAL,   +180, PIN_IR_METAL   },
+    { WASTE_PAPER,    +90, PIN_IR_PAPER   },
+    { WASTE_GLASS,      0, PIN_IR_GLASS   },
+    { WASTE_PLASTIC,  -90, PIN_IR_PLASTIC },
+};
 
 // ISR đọc mức chân qua GPIO_IN1_REG — chỉ đúng cho GPIO >= 32.
-static_assert(PIN_IR_PLASTIC >= 32 && PIN_IR_GLASS >= 32 &&
-              PIN_IR_PAPER   >= 32 && PIN_IR_METAL >= 32,
-              "ISR doc GPIO_IN1_REG nen 4 chan IR phai >= GPIO32");
+static constexpr bool pinsReadableByIsr(int i) {
+    return i >= STATION_COUNT || (STATION[i].pin >= 32 && pinsReadableByIsr(i + 1));
+}
+static_assert(pinsReadableByIsr(0), "ISR doc GPIO_IN1_REG nen 4 chan IR phai >= GPIO32");
 static_assert(STATION_COUNT == IR_POSITION_COUNT, "Moi station co dung 1 cam bien");
-static_assert(STATION_POS[STATION_HOME_IDX] == HOME_POS && STATION_HOME_IDX == IDX_GLASS,
+static_assert(STATION[STATION_HOME_IDX].pos == HOME_POS && STATION_HOME_IDX == IDX_GLASS,
               "HOME phai la Thuy tinh");
-static_assert(STATION_TWIST_DEG[STATION_HOME_IDX] == 0, "Goc xoan lay HOME lam goc 0");
+static_assert(STATION[STATION_HOME_IDX].twistDeg == 0, "Goc xoan lay HOME lam goc 0");
 
-// Bit của từng chân trong GPIO_IN1_REG — để trong DRAM cho ISR.
+// Bit của từng chân trong GPIO_IN1_REG — để trong DRAM cho ISR (bảng STATION nằm
+// trong flash, ISR không được đọc khi cache đang tắt lúc ghi NVS).
 static DRAM_ATTR const uint32_t STATION_BIT[STATION_COUNT] = {
-    1u << (PIN_IR_METAL - 32), 1u << (PIN_IR_PAPER - 32),
-    1u << (PIN_IR_GLASS - 32), 1u << (PIN_IR_PLASTIC - 32),
+    1u << (STATION[0].pin - 32), 1u << (STATION[1].pin - 32),
+    1u << (STATION[2].pin - 32), 1u << (STATION[3].pin - 32),
 };
 
 // CW giảm chỉ số (về phía Kim loại), CCW tăng chỉ số (về phía Nhựa).
@@ -105,11 +50,11 @@ static const char* dirName(int dir) { return dir == MOTOR_DIR_CW ? "CW" : "CCW";
 static bool isEndpoint(int i) { return i == 0 || i == STATION_COUNT - 1; }
 
 static int stationIdx(int pos) {
-    for (int i = 0; i < STATION_COUNT; i++) if (STATION_POS[i] == pos) return i;
+    for (int i = 0; i < STATION_COUNT; i++) if (STATION[i].pos == pos) return i;
     return IDX_NONE;
 }
 
-const char* motionPosName(int pos) {
+static const char* posName(int pos) {
     switch (pos) {
         case WASTE_PLASTIC: return "Nhua";
         case WASTE_GLASS:   return "Thuy tinh(HOME)";
@@ -119,7 +64,7 @@ const char* motionPosName(int pos) {
     }
 }
 static const char* stName(int idx) {
-    return motionPosName(idx >= 0 ? STATION_POS[idx] : WASTE_NONE);
+    return posName(idx >= 0 ? STATION[idx].pos : WASTE_NONE);
 }
 
 // ---------------------------------------------------------------- ISR
@@ -203,7 +148,7 @@ static int hintSide() {
     }
     const bool m = nv.fromIdx == IDX_METAL   || nv.toIdx == IDX_METAL;
     const bool p = nv.fromIdx == IDX_PLASTIC || nv.toIdx == IDX_PLASTIC;
-    if (m && p) return 0;   // Kim loại ↔ Nhựa (chỉ có ở hiệu chuẩn): ống có thể ở bất cứ đâu trên cung
+    if (m && p) return 0;   // Kim loại ↔ Nhựa (không còn lệnh nào đi thẳng như vậy): ống có thể ở bất cứ đâu trên cung
     return m ? +1 : p ? -1 : 0;
 }
 
@@ -228,6 +173,8 @@ static void printHint() {
 
 // ---------------------------------------------------------------- State
 
+static void printState();
+
 static int  curIdx       = IDX_NONE;
 static bool curEstimated = false;     // vị trí do canh giờ, không do cảm biến xác nhận
 
@@ -237,16 +184,7 @@ static int         consecFail   = 0;
 static char        faultBuf[96];          // lý do FAULT nạp lại từ NVS lúc boot
 
 bool        motionFaulted()           { return faultLatched; }
-const char* motionFaultReason()       { return faultLatched ? faultWhy : NULL; }
-int         motionPosition()          { return curIdx >= 0 ? STATION_POS[curIdx] : WASTE_NONE; }
-bool        motionPositionEstimated() { return curIdx >= 0 && curEstimated; }
-bool        motionIsHome()            { return curIdx == STATION_HOME_IDX; }
-uint8_t     motionDeadMask()          { return nv.deadMask; }
-
-int motionTwistDeg(int pos) {
-    int i = stationIdx(pos);
-    return i < 0 ? MOTION_TWIST_UNKNOWN : STATION_TWIST_DEG[i];
-}
+int         motionPosition()          { return curIdx >= 0 ? STATION[curIdx].pos : WASTE_NONE; }
 
 static bool isDead(int i) { return i >= 0 && (nv.deadMask & (1u << i)); }
 
@@ -295,7 +233,7 @@ static void motorGo(int dir) {
     motorRan = true;
 }
 
-void motionCoast() {
+static void motorCoast() {
     ledcWrite(MOTOR_LEDC_CH_IN1, 0);
     ledcWrite(MOTOR_LEDC_CH_IN2, 0);
 }
@@ -304,7 +242,7 @@ static void motorBrake() {
     ledcWrite(MOTOR_LEDC_CH_IN1, MOTOR_DUTY_MAX);
     ledcWrite(MOTOR_LEDC_CH_IN2, MOTOR_DUTY_MAX);
     vTaskDelay(pdMS_TO_TICKS(MOTOR_BRAKE_MS));
-    motionCoast();
+    motorCoast();
     lastStopMs = millis();
 }
 
@@ -319,7 +257,7 @@ static void waitDeadtime() {
 // ---------------------------------------------------------------- IR đọc mức
 
 static bool irRaw(int i) {
-    bool low = digitalRead(STATION_PIN[i]) == LOW;
+    bool low = digitalRead(STATION[i].pin) == LOW;
     return IR_ACTIVE_LOW ? low : !low;
 }
 
@@ -346,11 +284,11 @@ static int maskIdx(uint8_t m) {
     return MASK_MULTI;
 }
 
-void motionPrintIrDump() {
+static void printIrDump() {
     Serial.print("  [IR] ");
     for (int i = 0; i < STATION_COUNT; i++) {
-        Serial.printf("%s(GPIO%d)=%d%s%s | ", stName(i), STATION_PIN[i],
-                      digitalRead(STATION_PIN[i]), irRaw(i) ? "*" : " ",
+        Serial.printf("%s(GPIO%d)=%d%s%s | ", stName(i), STATION[i].pin,
+                      digitalRead(STATION[i].pin), irRaw(i) ? "*" : " ",
                       isDead(i) ? "[CHET]" : "");
     }
     Serial.printf("su kien=%u  canh bi loai=%u\n", (unsigned)evtHead, (unsigned)irRejected);
@@ -360,10 +298,6 @@ void motionPrintIrDump() {
 
 static void latchFault(const char* why) {
     motorBrake();
-#if !MOTION_FAULT_LATCH
-    Serial.printf("[CANH BAO NANG] %s — KHONG khoa (MOTION_FAULT_LATCH=0). Kiem tra day cap!\n", why);
-    return;
-#endif
     // Lưu chốt qua mất điện: reset nguồn KHÔNG được là lối gỡ FAULT, vì một IR
     // không cho biết độ xoắn (xem mục (5)). Key riêng, không đụng NvState.
     // Motor vừa phanh xong ở trên nên ghi flash lúc này là an toàn.
@@ -375,9 +309,9 @@ static void latchFault(const char* why) {
     Serial.printf ("# [FAULT] HE THONG DA KHOA: %s\n", why);
     Serial.println("# Moi lenh quay/ve HOME se bi TU CHOI.");
     Serial.println("#   1. Kiem tra day cap — co bi xoan qua muc khong?");
-    Serial.println("#   2. Jog ('[' / ']') hoac quay TAY ong ve ngan Thuy tinh,");
+    Serial.println("#   2. Giu nut JOG CW/CCW (hoac quay TAY) dua ong ve ngan Thuy tinh,");
     Serial.println("#      day phai THANG hoan toan khi ong dung o do.");
-    Serial.println("#   3. Bam 'f' de mo khoa (hoac reset nguon khi ong o Thuy tinh).");
+    Serial.println("#   3. Tha nut khi ong dung tren Thuy tinh -> tu mo khoa (hoac reset nguon).");
     Serial.println("#   Chot duoc luu NVS: reset nguon o ngan khac van KHOA.");
     Serial.println("############################################################");
 }
@@ -386,11 +320,9 @@ static void noteFailure(const char* why, bool severe) {
     if (severe) { latchFault(why); return; }
     if (faultLatched) return;
     Serial.printf("  [BAO VE] Loi: %s\n", why);
-#if MOTION_FAULT_LATCH
     consecFail++;
     Serial.printf("  [BAO VE] Lan loi thu %d/%d lien tiep.\n", consecFail, MOTION_MAX_CONSEC_FAIL);
     if (consecFail >= MOTION_MAX_CONSEC_FAIL) latchFault(why);
-#endif
 }
 
 static void noteSuccess() { consecFail = 0; }
@@ -401,7 +333,7 @@ static bool markDead(int i, const char* how) {
     if (isDead(i)) return true;
     Serial.println("");
     Serial.println("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
-    Serial.printf ("!! [IR HONG] Cam bien %s (GPIO%d): %s\n", stName(i), STATION_PIN[i], how);
+    Serial.printf ("!! [IR HONG] Cam bien %s (GPIO%d): %s\n", stName(i), STATION[i].pin, how);
     if (nv.deadMask) {
         Serial.println("!! Da co mot cam bien chet khac — KHONG du moc de canh gio.");
         Serial.println("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
@@ -410,7 +342,7 @@ static bool markDead(int i, const char* how) {
     }
     nv.deadMask |= (1u << i);
     Serial.println("!! Chuyen sang CHE DO SUY GIAM: doan toi cam bien nay se CANH GIO");
-    Serial.println("!! tu canh IR song gan nhat. Sua cam bien roi bam 'd' de xoa danh dau.");
+    Serial.println("!! tu canh IR song gan nhat. Sua cam bien; danh dau tu go khi cam bien len canh dung cho.");
     Serial.println("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
     return true;
 }
@@ -497,7 +429,7 @@ static bool finishAt(int to, int dir, bool timed) {
         return true;
     }
     if (idx == MASK_MULTI) {
-        motionPrintIrDump();
+        printIrDump();
         curIdx = IDX_NONE;
         nvCommit();
         noteFailure("nhieu cam bien cung bao CO VAT khi dung yen", true);
@@ -525,7 +457,7 @@ static bool sequenceError(int got, int want, int dir) {
     Serial.println("        Ong quay DUNG huong  -> tam phan quang lech / bien tro LM393 sai nguong.");
     resync();
     if (curIdx == IDX_NONE) { curIdx = got; nvMarkStopped(got); }
-    motionPrintIrDump();
+    printIrDump();
     noteFailure("cam bien vuot qua khong dung thu tu", wrapPair(want, got));
     return false;
 }
@@ -556,7 +488,7 @@ static MoveResult recoverMissedTarget(int cur, int k, int dir) {
             Serial.printf("[ERROR] Ong KHONG roi khoi %s — ket co khi hoac motor khong quay.\n", stName(cur));
             Serial.println("        1. 12V da vao terminal POWER cua DRV8871 chua? GND chung voi ESP32?");
             Serial.println("        2. MOTOR_SPEED du thang ma sat tinh khi da lap ong chua?");
-            motionPrintIrDump();
+            printIrDump();
             noteFailure("ong khong roi khoi vi tri xuat phat", false);
             return MV_FAIL;
         }
@@ -611,7 +543,7 @@ static MoveResult recoverMissedTarget(int cur, int k, int dir) {
 
     Serial.printf("  [KIEM CHUNG] Lui mat %ums (t90 tham chieu %ums).\n", (unsigned)backMs, ref);
     if (!ref) {
-        noteFailure("chua co so do t90 — khong phan biet duoc KET hay IR CHET. Chay 'c' khi IR con tot", false);
+        noteFailure("chua co so do t90 — khong phan biet duoc KET hay IR CHET (chua quay du chang de hoc thoi gian)", false);
         return MV_FAIL;
     }
     if (backMs * 100u >= (uint32_t)ref * MOTION_PROBE_MIN_PCT) {
@@ -631,7 +563,7 @@ static MoveResult runMove(int from, int to) {
     const int ds   = dirSlot(dir);
 
     Serial.printf("[ROTATE] %s (%+d do) -> %s (%+d do) | %s, %d doan%s\n",
-                  stName(from), STATION_TWIST_DEG[from], stName(to), STATION_TWIST_DEG[to],
+                  stName(from), STATION[from].twistDeg, stName(to), STATION[to].twistDeg,
                   dirName(dir), abs(to - from), nv.deadMask ? " | CHE DO SUY GIAM" : "");
 
     nvMarkMoving(from, to);
@@ -817,7 +749,7 @@ static bool seekMove(int dir, bool useHint) {
     if (idx < 0) {
         curIdx = IDX_NONE;
         Serial.println("[SEEK] KHONG gap cam bien nao. Ong khong quay, hoac IR tren doan nay deu hong.");
-        motionPrintIrDump();
+        printIrDump();
         noteFailure("do vi tri khong gap cam bien nao", false);
         return false;
     }
@@ -835,13 +767,13 @@ static bool seekMove(int dir, bool useHint) {
     return true;
 }
 
-// Xác định vị trí. useHint = false khi người vận hành đã xác nhận dây thẳng ('f').
+// Xác định vị trí. useHint = false khi người vận hành đã xác nhận dây thẳng (motionUnlockIfAtHome).
 static bool locate(bool useHint) {
     uint8_t m  = irMask();
     int    idx = maskIdx(m);
 
     if (idx == MASK_MULTI) {
-        motionPrintIrDump();
+        printIrDump();
         curIdx = IDX_NONE;
         noteFailure("nhieu cam bien cung bao CO VAT khi dung yen — chap/lech tam phan quang", true);
         return false;
@@ -866,17 +798,8 @@ static bool locate(bool useHint) {
 
 static bool refuseIfFault() {
     if (!faultLatched) return false;
-    Serial.printf("[TU CHOI] He dang KHOA (FAULT): %s. Thao xoan roi bam 'f'.\n", faultWhy);
+    Serial.printf("[TU CHOI] He dang KHOA (FAULT): %s. Thao xoan bang nut JOG roi tha o ngan Thuy tinh.\n", faultWhy);
     return true;
-}
-
-bool motionSeek() {
-    Op op;
-    if (refuseIfFault()) return false;
-    curIdx = IDX_NONE;
-    bool ok = locate(true);
-    motionPrintState();
-    return ok;
 }
 
 // Đưa ống từ vị trí đã biết tới station t (một chặng), kể cả lần thử lại bằng
@@ -917,7 +840,7 @@ bool motionRotateTo(int target) {
     if (curIdx != STATION_HOME_IDX && t != STATION_HOME_IDX) {
         Serial.printf("[ROTATE] Ong dang o %s, KHONG phai HOME — chu ky truoc bi ngat. Ve HOME truoc...\n",
                       stName(curIdx));
-        if (!moveTo(STATION_HOME_IDX)) { motionPrintState(); return false; }
+        if (!moveTo(STATION_HOME_IDX)) { printState(); return false; }
     }
 
     const bool ok = moveTo(t);
@@ -925,7 +848,7 @@ bool motionRotateTo(int target) {
         noteSuccess();
         Serial.printf("[ROTATE_DONE] Da den %s%s.\n", stName(t), curEstimated ? " (uoc luong bang canh gio)" : "");
     }
-    motionPrintState();
+    printState();
     return ok;
 }
 
@@ -953,12 +876,12 @@ bool motionHomeOnBoot() {
     if (faultLatched) {
         // Chốt từ lần chạy trước. Chỉ gỡ khi ống ĐANG ĐỨNG trên Thủy tinh (người
         // vận hành đã quay tay về đó, dây thẳng) — Thủy tinh là station duy nhất
-        // không mơ hồ về độ xoắn. IR Thủy tinh đã chết thì không tin được → 'f'.
+        // không mơ hồ về độ xoắn. IR Thủy tinh đã chết thì không tin được → giữ khóa.
         Serial.printf("[BOOT] Lan truoc da KHOA (FAULT): %s\n", faultWhy);
         if (irMask() != (1u << STATION_HOME_IDX)) {
-            motionPrintIrDump();
+            printIrDump();
             Serial.println("[BOOT] Ong KHONG dung tren Thuy tinh — giu KHOA, motor khong chay.");
-            Serial.println("       Quay tay ong ve Thuy tinh (day thang) roi reset, hoac jog + 'f'.");
+            Serial.println("       Quay tay ong ve Thuy tinh (day thang) roi reset, hoac JOG ve Thuy tinh.");
             return false;
         }
         Serial.println("[BOOT] Ong dang o Thuy tinh — coi nhu da thao xoan, MO KHOA.");
@@ -978,51 +901,13 @@ bool motionHomeOnBoot() {
     return ok;
 }
 
-bool motionCalibrate() {
-    Op op;
-    if (refuseIfFault()) return false;
-    if (nv.deadMask) {
-        Serial.println("[CALIB] Dang co IR bi danh dau CHET — sua roi bam 'd' truoc khi hieu chuan.");
-        return false;
-    }
-    if (!motionGoHome()) return false;
-    if (curEstimated) { Serial.println("[CALIB] Vi tri HOME dang la uoc luong — khong hieu chuan."); return false; }
+// Mở khóa CHỈ KHI ống đứng đúng trên Thủy tinh (người đã jog / quay tay về HOME,
+// dây thẳng) — cùng tiêu chí với boot. Bỏ gợi ý vị trí cũ trong NVS rồi dò lại.
+// Không quay motor khi IR Thủy tinh còn che. Không FAULT → true.
+bool motionUnlockIfAtHome() {
+    if (!faultLatched) return true;
+    if (irMask() != (1u << STATION_HOME_IDX)) return false;
 
-    Serial.println("[CALIB] Quet: HOME -> Kim loai -> Nhua -> HOME. SPACE de dung.");
-    const uint16_t oldF0 = nv.tFirst[0], oldF1 = nv.tFirst[1], oldM0 = nv.tMid[0], oldM1 = nv.tMid[1];
-    nv.tFirst[0] = nv.tFirst[1] = nv.tMid[0] = nv.tMid[1] = 0;
-
-    static const int legs[] = { IDX_METAL, IDX_PLASTIC, STATION_HOME_IDX };
-    bool ok = true;
-    for (int leg : legs) {
-        if (runMove(curIdx, leg) != MV_OK || curIdx != leg) { ok = false; break; }
-    }
-    if (ok && (!nv.tFirst[0] || !nv.tFirst[1] || !nv.tMid[0] || !nv.tMid[1])) ok = false;
-
-    if (!ok) {
-        nv.tFirst[0] = oldF0; nv.tFirst[1] = oldF1; nv.tMid[0] = oldM0; nv.tMid[1] = oldM1;
-        nvCommit();
-        Serial.println("[CALIB] THAT BAI — giu so do cu.");
-        motionPrintState();
-        return false;
-    }
-    nvCommit();
-    noteSuccess();
-    Serial.printf("[CALIB] Xong. CW: tFirst=%ums tMid=%ums | CCW: tFirst=%ums tMid=%ums\n",
-                  nv.tFirst[0], nv.tMid[0], nv.tFirst[1], nv.tMid[1]);
-    Serial.printf("        Goi y SEEK_BLIND_MS trong khoang (%u, %u).\n",
-                  (unsigned)max(nv.tFirst[0], nv.tFirst[1]),
-                  (unsigned)(min(nv.tFirst[0], nv.tFirst[1]) + min(nv.tMid[0], nv.tMid[1])));
-    return true;
-}
-
-void motionClearDeadMask() {
-    nv.deadMask = 0;
-    nvCommit();
-    Serial.println("[IR] Da xoa danh dau cam bien chet. Nen chay 'c' de kiem tra lai ca 4.");
-}
-
-bool motionClearFault() {
     Op op;
     Serial.println("[FAULT] Mo khoa — bo goi y vi tri cu trong NVS, xac dinh lai tu dau...");
     faultLatched = false;
@@ -1039,7 +924,7 @@ bool motionClearFault() {
         if (!estop) latchFault("khong xac dinh duoc vi tri sau khi mo khoa");
         return false;
     }
-    Serial.println("[FAULT] Da mo khoa. Nen bam '0' ve HOME truoc khi chay chu ky.");
+    Serial.println("[FAULT] Da mo khoa.");
     return true;
 }
 
@@ -1059,10 +944,10 @@ void motionJogStop() { motorBrake(); }
 
 // ------------------------------------------------------------ In trạng thái
 
-void motionPrintState() {
-    Serial.printf("[STATE] vi tri=%s%s | xoan=", stName(curIdx), motionPositionEstimated() ? " (uoc luong)" : "");
+static void printState() {
+    Serial.printf("[STATE] vi tri=%s%s | xoan=", stName(curIdx), (curIdx >= 0 && curEstimated) ? " (uoc luong)" : "");
     if (curIdx < 0) Serial.print("?");
-    else            Serial.printf("%+d do", STATION_TWIST_DEG[curIdx]);
+    else            Serial.printf("%+d do", STATION[curIdx].twistDeg);
     Serial.printf(" | CW tFirst/tMid=%u/%ums  CCW=%u/%ums\n",
                   nv.tFirst[0], nv.tMid[0], nv.tFirst[1], nv.tMid[1]);
     if (nv.deadMask) {
@@ -1071,7 +956,7 @@ void motionPrintState() {
         Serial.println(" — che do suy giam");
     }
     if (faultLatched)
-        Serial.printf("        !! DANG KHOA (FAULT): %s — bam 'f' de mo khoa.\n", faultWhy);
+        Serial.printf("        !! DANG KHOA (FAULT): %s — JOG ve Thuy tinh de mo khoa.\n", faultWhy);
     else if (consecFail)
         Serial.printf("        canh bao: %d/%d lan loi lien tiep.\n", consecFail, MOTION_MAX_CONSEC_FAIL);
 }
@@ -1084,13 +969,13 @@ void motionBegin() {
     ledcSetup(MOTOR_LEDC_CH_IN2, MOTOR_LEDC_FREQ, MOTOR_LEDC_BITS);
     ledcAttachPin(PIN_MOTOR_IN1, MOTOR_LEDC_CH_IN1);
     ledcAttachPin(PIN_MOTOR_IN2, MOTOR_LEDC_CH_IN2);
-    motionCoast();
+    motorCoast();
 
     // GPIO 34/35 input-only, không có trở kéo nội. DO của LM393 là open-collector,
     // mức HIGH nhờ trở kéo trên module (xem CLAUDE.md về chia áp 10k+20k).
     for (int i = 0; i < STATION_COUNT; i++) {
-        pinMode(STATION_PIN[i], INPUT);
-        attachInterruptArg(digitalPinToInterrupt(STATION_PIN[i]), irIsr,
+        pinMode(STATION[i].pin, INPUT);
+        attachInterruptArg(digitalPinToInterrupt(STATION[i].pin), irIsr,
                            (void*)(intptr_t)i, IR_ACTIVE_LOW ? FALLING : RISING);
     }
 

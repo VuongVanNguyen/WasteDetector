@@ -15,27 +15,29 @@ static int measureDistanceCm() {
     return (int)(duration * 0.0343f / 2.0f);
 }
 
-static void sendEvent(const char* event) {
+// Đẩy một event lên Pi; có `key` thì kèm một trường số nguyên.
+static void sendEvent(const char* event, const char* key = NULL, int value = 0) {
     JsonDocument doc;
     doc["event"] = event;
+    if (key) doc[key] = value;
     serializeJson(doc, UART_PI);
     UART_PI.print('\n');
 }
 
-static void sendEventInt(const char* event, const char* key, int value) {
-    JsonDocument doc;
-    doc["event"] = event;
-    doc[key]     = value;
-    serializeJson(doc, UART_PI);
-    UART_PI.print('\n');
+// Chuyển lệnh từ Pi sang Core 1 qua commandQueue.
+static void forwardCmd(const char* name, int param) {
+    Command_t msg;
+    strlcpy(msg.cmd, name, sizeof(msg.cmd));
+    msg.param = param;
+    xQueueSend(commandQueue, &msg, pdMS_TO_TICKS(10));
 }
 
 static const char* errorCodeName(int param) {
     switch (param) {
-        case 1:  return "INVALID_CMD";
-        case 2:  return "HOME_FAILED";
-        case 3:  return "MOTION_FAULT";   // engine da KHOA — xem tasks.h
-        default: return "MOTOR_TIMEOUT";
+        case ERR_INVALID_CMD:  return "INVALID_CMD";
+        case ERR_HOME_FAILED:  return "HOME_FAILED";
+        case ERR_MOTION_FAULT: return "MOTION_FAULT";   // engine da KHOA — xem tasks.h
+        default:               return "MOTOR_TIMEOUT";
     }
 }
 
@@ -75,7 +77,7 @@ void taskComms(void* pvParameters) {
         if (detected && !objectPresent) {
             objectPresent = true;
             if (readyForObject) {
-                sendEventInt("OBJECT_DETECTED", "distance", dist);
+                sendEvent("OBJECT_DETECTED", "distance", dist);
                 readyForObject = false;     // khoá cho tới READY kế tiếp
             }
         } else if (!detected && objectPresent) {
@@ -97,36 +99,13 @@ void taskComms(void* pvParameters) {
                 const char* cmd = doc["cmd"];
                 if (!cmd) continue;
 
-                if (strcmp(cmd, "KNOCK") == 0) {
-                    Command_t msg;
-                    strlcpy(msg.cmd, "KNOCK", sizeof(msg.cmd));
-                    msg.param = doc["count"] | 1;
-                    xQueueSend(commandQueue, &msg, pdMS_TO_TICKS(10));
-
-                } else if (strcmp(cmd, "ROTATE") == 0) {
-                    Command_t msg;
-                    strlcpy(msg.cmd, "ROTATE", sizeof(msg.cmd));
-                    msg.param = doc["target"] | WASTE_NONE;
-                    xQueueSend(commandQueue, &msg, pdMS_TO_TICKS(10));
-
-                } else if (strcmp(cmd, "DISCHARGE") == 0) {
-                    Command_t msg;
-                    strlcpy(msg.cmd, "DISCHARGE", sizeof(msg.cmd));
-                    msg.param = 0;
-                    xQueueSend(commandQueue, &msg, pdMS_TO_TICKS(10));
-
-                } else if (strcmp(cmd, "HOME") == 0) {
-                    // Lối khôi phục cho Pi: ép ống về HOME (ngăn Thủy tinh) mà
-                    // không cần một chu kỳ đầy đủ. Dùng sau khi Pi huỷ chu kỳ
-                    // giữa chừng. KHÔNG gỡ được chốt FAULT — cái đó cần người.
-                    Command_t msg;
-                    strlcpy(msg.cmd, "HOME", sizeof(msg.cmd));
-                    msg.param = 0;
-                    xQueueSend(commandQueue, &msg, pdMS_TO_TICKS(10));
-
-                } else if (strcmp(cmd, "PING") == 0) {
-                    sendEvent("ALIVE");
-                }
+                if      (strcmp(cmd, "KNOCK")     == 0) forwardCmd("KNOCK", doc["count"] | 1);
+                else if (strcmp(cmd, "ROTATE")    == 0) forwardCmd("ROTATE", doc["target"] | WASTE_NONE);
+                else if (strcmp(cmd, "DISCHARGE") == 0) forwardCmd("DISCHARGE", 0);
+                // HOME: lối khôi phục cho Pi — ép ống về HOME (ngăn Thủy tinh) mà không
+                // cần một chu kỳ đầy đủ. KHÔNG gỡ được chốt FAULT — cái đó cần người.
+                else if (strcmp(cmd, "HOME")      == 0) forwardCmd("HOME", 0);
+                else if (strcmp(cmd, "PING")      == 0) sendEvent("ALIVE");
 
             } else if (ch != '\r') {
                 if (inputBuffer.length() < 256)

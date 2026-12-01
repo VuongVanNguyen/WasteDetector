@@ -39,6 +39,14 @@
 #define PIN_ULTRASONIC_TRIG 5
 #define PIN_ULTRASONIC_ECHO 4   // via 10k+20k voltage divider
 
+// 3 nút điều khiển tay (DỪNG KHẨN / quay CW / quay CCW). Mỗi nút nối chân → GND,
+// nhấn = LOW. Dùng INPUT_PULLUP nội nên CHƯA LẮP NÚT thì chân luôn HIGH = không
+// bao giờ bị coi là đang bấm. Không dùng GPIO 34-39 (không có pull-up nội) và
+// các chân strapping (0/2/12/15).
+#define PIN_BTN_STOP    27   // giữ = hủy mọi lệnh quay đang chạy, chặn jog
+#define PIN_BTN_JOG_CW  13   // giữ = quay CW  (về phía Giấy → Kim loại), thả = dừng
+#define PIN_BTN_JOG_CCW 23   // giữ = quay CCW (về phía Nhựa), thả = dừng
+
 // UART2 to Raspberry Pi
 #define UART_PI         Serial2
 #define PIN_UART_RX     16
@@ -53,7 +61,6 @@
 #define WASTE_GLASS     2
 #define WASTE_PAPER     3
 #define WASTE_METAL     4
-#define WASTE_ANY       (-1)    // "cam bien bat ky" — dung cho homing/do chieu
 
 // ============================================================
 // Timing constants (ms) — calibrate with real hardware
@@ -70,9 +77,8 @@
                                         // khi chua di het hanh trinh.
 #define KNOCK_SETTLE_MS         250     // time for servo to return to rest
 
-#define SERVO_MIN_US            600     // xung ung voi 0deg — DUNG CHUNG cho test_servo
-#define SERVO_MAX_US            2400    // xung ung voi 180deg  va firmware production, de
-                                        // goc do bang 'test_servo' khop goc chay that
+#define SERVO_MIN_US            600     // xung ung voi 0deg
+#define SERVO_MAX_US            2400    // xung ung voi 180deg
 
 // Servo cua nghi (dong) o 90deg, mo ve 0 hoac 180 tuy chieu lap.
 // Lap nguoc chieu -> chi doi DOOR_DIR, khong sua goc.
@@ -85,7 +91,6 @@
 #define DOOR_SETTLE_MS          500     // settle time after door closes
 
 #define MOTOR_SPEED             180     // duty PWM 0-255 vào chân chiều — calibrate
-#define MOTOR_TIMEOUT_MS        5000    // max rotation time per step before error
 #define MOTOR_BRAKE_MS          80      // thời gian GIỮ phanh chủ động
                                         // DRV8871: phanh = CẢ HAI chân ở duty max.
                                         // Cả hai ở 0 là THẢ TRÔI, không phải phanh.
@@ -93,11 +98,12 @@
                                         // Đảo chiều lúc đang quay: back-EMF cộng vào
                                         // nguồn 12V => dòng đỉnh vài A, sụt rail chung,
                                         // ESP32 có thể brownout-reset.
-#define MOTOR_FREE_JOG_MAX_MS   20000   // trần an toàn cho quay tự do THÁO XOẮN
-                                        // (test_motor_ir, lệnh '['/']'). Không phải
-                                        // canh giờ vị trí — chỉ để tự dừng nếu quên
-                                        // bấm SPACE / rớt Serial.
-#define MOTOR_SETTLE_MS         120     // chờ ổn định rồi mới đọc lại cảm biến
+#define BTN_DEBOUNCE_MS         10      // nút phải LOW liên tục ngần này ms mới tính là bấm
+#define MANUAL_POLL_MS          20      // chu kỳ quét nút khi Core 1 rảnh (hàng đợi lệnh rỗng)
+#define MOTOR_JOG_MAX_MS        20000   // trần an toàn cho MỘT lần giữ nút quay tay (jog
+                                        // không có IR, không có trần xoắn). Hết trần là tự
+                                        // dừng — phòng nút kẹt / chập xuống GND.
+#define MOTOR_SETTLE_MS         120    // chờ ổn định rồi mới đọc lại cảm biến
 #define MOTOR_LEDC_CH_IN1      4       // LEDC channel cho PIN_MOTOR_IN1
 #define MOTOR_LEDC_CH_IN2       5       // LEDC channel cho PIN_MOTOR_IN2
 #define MOTOR_LEDC_FREQ         5000    // PWM frequency for motor control (Hz)
@@ -110,8 +116,6 @@
 #define ULTRASONIC_DETECT_CM    17      // object present if distance < this
 #define ULTRASONIC_POLL_MS      100     // HC-SR04 poll interval
 
-#define IR_THRESHOLD            500     // ADC value — CHỈ dùng cho lệnh monitor 'm'
-                                        // khi hiệu chỉnh biến trở. Không dùng để dừng motor.
 #define IR_DEBOUNCE_US          2000    // bỏ qua cạnh mới trong vòng 2ms sau cạnh trước
                                         // (nhiễu chổi than là xung µs; vật đi qua cảm biến
                                         //  thật kéo dài hàng chục ms)
@@ -138,14 +142,14 @@
 //     Nhựa      → CCW, vượt 1 cảm biến
 //     Thủy tinh → không quay, đã ở HOME
 //
-// Độ xoắn CÓ DẤU, gốc tại HOME:  xoắn = STATION_TWIST_DEG[idx] ∈ [−90°, +180°].
+// Độ xoắn CÓ DẤU, gốc tại HOME:  xoắn = STATION[idx].twistDeg ∈ [−90°, +180°].
 //
 // ⚠️ ĐIỀU KIỆN VẬT LÝ BẮT BUỘC
 //    1. Bốn ngăn phải nằm quanh ống ĐÚNG dãy  Kim loại → Giấy → Thủy tinh →
 //       Nhựa  ở 4 slot cách nhau 90°. Khoảng 90° còn lại (Kim loại ↔ Nhựa) là
 //       VÙNG CẤM, ống không bao giờ đi qua. Hoán vị vật lý khác đi thì phép trừ
 //       chỉ số trong doRotate/motionGoHome chọn sai chiều và ống vượt vùng cấm.
-//       Muốn đổi thứ tự: sửa DUY NHẤT mảng STATION_POS[] trong motion.cpp —
+//       Muốn đổi thứ tự: sửa DUY NHẤT bảng STATION[] trong motion.cpp —
 //       mọi thứ khác suy ra từ nó.
 //    2. Dây cáp phải được dress THẲNG HOÀN TOÀN khi ống đứng TẠI THỦY TINH.
 //       Neo thẳng ở chỗ khác thì toàn bộ dải xoắn dịch đi theo — neo tại Kim
@@ -159,8 +163,6 @@
                                         // không còn là điểm ảo chen giữa dãy nữa.
 #define STATION_HOME_IDX        2       // chỉ số của Thủy tinh trong dãy station
 #define HOME_POS                WASTE_GLASS   // HOME == ngăn Thủy tinh
-#define DEGREES_PER_STEP        90      // góc giữa 2 ngăn kề nhau
-#define MAX_TWIST_DEG           180     // |xoắn| lớn nhất — đầu mút Kim loại
 #define MOTOR_DIR_CW            0       // chiều thuận (IN1=PWM, IN2=0) — GIẢM chỉ số,
                                         // tức HOME → Giấy → Kim loại
 #define MOTOR_DIR_CCW           1       // chiều nghịch (IN1=0, IN2=PWM) — TĂNG chỉ số,
@@ -182,7 +184,7 @@
 // khi đang đi tới Kim loại, hoặc lần cuối đứng ở Kim loại) → dò CCW, để không
 // đi sâu thêm vào vùng cấm. Chi tiết: motion.cpp mục (5).
 #define SEEK_BLIND_MS           2500    // trần thời gian cho MỘT đoạn 90° khi CHƯA có
-                                        // số đo thật (chưa chạy 'c' / chưa quay đủ
+                                        // số đo thật (chưa quay đủ
                                         // các chặng). Phải LỚN HƠN thời gian quay 90°
                                         // nhưng NHỎ HƠN thời gian quay 180°. Khi đã có
                                         // số đo, engine tự dùng t90 × MOTION_MISS_PCT.
@@ -198,12 +200,6 @@
 // Mọi cơ chế dưới đây có chung một mục đích: khi một điểm logic hỏng (cảm biến
 // chết, sai chiều, tấm phản quang rơi, ống kẹt), hệ PHẢI dừng hẳn thay vì chạy
 // tiếp và cuốn dây. Motor là thứ duy nhất trong máy này có thể tự phá hỏng mình.
-#ifndef MOTION_FAULT_LATCH
-#define MOTION_FAULT_LATCH      1       // 0 = KHÔNG chốt FAULT: lỗi chỉ phanh + in cảnh
-                                        // báo, lệnh kế tiếp vẫn chạy được (tiện khi
-                                        // test). 1 = chốt như thiết kế gốc — BẬT LẠI
-                                        // cho production vì đó là thứ chặn cuốn đứt dây.
-#endif
 #define MOTION_MAX_CONSEC_FAIL  2       // số lần quay lỗi LIÊN TIẾP trước khi chốt
                                         // FAULT. Một lần lỗi có thể là kẹt rác nhất
                                         // thời; hai lần liên tiếp thì phải có người
