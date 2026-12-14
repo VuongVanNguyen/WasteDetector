@@ -927,7 +927,6 @@ bool motionUnlockIfAtHome() {
     Serial.println("[FAULT] Da mo khoa.");
     return true;
 }
-
 // ------------------------------------------------------------ Jog
 
 void motionJogStart(int dir) {

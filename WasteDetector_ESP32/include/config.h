@@ -24,7 +24,8 @@
 // GPIO 27 (ENA cũ của L298N) nay BỎ TRỐNG — DRV8871 không có chân enable.
 
 // Servo SG90 (knock)
-#define PIN_SERVO_KNOCK 18   // LEDC Channel 0
+#define PIN_SERVO_KNOCK 22   // LEDC Channel 0 — trước là GPIO 18: đường tín hiệu 18 chập chờn
+                             // (servo lúc chạy lúc không dù xung LEDC đo được là đúng)
 
 // Servo MG90S (discharge door)
 #define PIN_SERVO_DOOR  19   // LEDC Channel 1
@@ -67,7 +68,7 @@
 // ============================================================
 #define KNOCK_INTERVAL_MS       700     // period between knock starts (ms)
                                         // PHAI >= DWELL + SETTLE + margin
-#define KNOCK_REST_ANGLE        100     // SG90 rest angle (deg)
+#define KNOCK_REST_ANGLE        100      // SG90 rest angle (deg)
 #define KNOCK_STRIKE_ANGLE      180     // SG90 strike angle (deg)
                                         // 180deg = xung 2400us: neu servo ru/nong khi go
                                         // la dang ghi vao gioi han co khi -> ha xuong ~170.
@@ -183,7 +184,7 @@
 // Mặc định dò theo CW. Ngoại lệ DUY NHẤT: NVS nói ống ở phía Kim loại (bị ngắt
 // khi đang đi tới Kim loại, hoặc lần cuối đứng ở Kim loại) → dò CCW, để không
 // đi sâu thêm vào vùng cấm. Chi tiết: motion.cpp mục (5).
-#define SEEK_BLIND_MS           2500    // trần thời gian cho MỘT đoạn 90° khi CHƯA có
+#define SEEK_BLIND_MS           4000    // trần thời gian cho MỘT đoạn 90° khi CHƯA có
                                         // số đo thật (chưa quay đủ
                                         // các chặng). Phải LỚN HƠN thời gian quay 90°
                                         // nhưng NHỎ HƠN thời gian quay 180°. Khi đã có
