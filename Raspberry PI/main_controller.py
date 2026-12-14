@@ -12,7 +12,9 @@ VAI TRÒ TRONG HỆ THỐNG
     Reader thread — pi_communication, gọi _on_esp32_event(). Handler CHỈ
                     set threading.Event / lưu dữ liệu, không làm việc nặng.
     Worker thread — _worker_loop → _process_waste(). Mọi lệnh blocking
-                    (thu âm, chụp ảnh, chờ event) chạy ở đây.
+                    (thu âm, chụp ảnh, chờ event) chạy ở đây. Lúc RẢNH nó gọi
+                    _maintain_link(): nối lại serial khi rớt, PING mỗi 30s,
+                    kiểm tra sụt áp Pi (vcgencmd get_throttled).
 
 
 FLOW 1 CHU KỲ (_process_waste) — đồng bộ với CLAUDE.md
@@ -111,6 +113,8 @@ Chạy:
 from __future__ import annotations
 
 import logging
+import signal
+import subprocess
 import threading
 import time
 from threading import Event
@@ -130,6 +134,16 @@ log = logging.getLogger("main")
 # Chờ KNOCK_DONE cuối: cả chuỗi gõ + đuôi thu âm + ~1s biên UART (spec bước 2d)
 _KNOCK_TIMEOUT_S = KNOCK_COUNT * KNOCK_INTERVAL_S + AUDIO_SEQUENCE_MARGIN_S + 1.0
 _FALLBACK_ALERT_STREAK = 2   # FALLBACK liên tiếp từ lần này → cảnh báo kiểm tra mic/camera
+
+# Bảo trì đường truyền — chỉ chạy lúc worker RẢNH (không có chu kỳ nào đang chạy)
+_HEARTBEAT_S = 30.0          # chu kỳ PING ESP32 + kiểm tra nguồn Pi khi rảnh
+_RECONNECT_BACKOFF_S = 5.0   # khoảng cách giữa 2 lần thử mở lại cổng serial
+_PING_FAIL_ALERT = 2         # PING hỏng liên tiếp từ lần này → log ERROR
+
+# Bit của `vcgencmd get_throttled`
+_THR_UNDERVOLT_NOW = 1 << 0
+_THR_UNDERVOLT_SEEN = 1 << 16
+_THR_THROTTLED_NOW = 1 << 2
 
 
 class MechanicalError(Exception):
@@ -152,6 +166,10 @@ class WasteDetectorSystem:
         self._last_error: str | None = None
         self._faulted = False          # ESP32 đã báo MOTION_FAULT — xem docstring
         self._fallback_streak = 0
+        self._last_link_try = 0.0      # lần thử nối lại serial gần nhất (monotonic)
+        self._last_heartbeat = time.monotonic()
+        self._ping_fails = 0
+        self._last_throttled: int | None = None
 
         self.esp32 = ESP32Comm()
         self.esp32.on_event = self._on_esp32_event
@@ -287,9 +305,68 @@ class WasteDetectorSystem:
             raise MechanicalError(f"{e} — vật ĐÃ xả, nhưng ống chưa về HOME") from None
         log.info("[System] Chu kỳ xong (%.1fs) — sẵn sàng vật tiếp theo", time.monotonic() - t_start)
 
+    # ----------------------------------------------------------
+    # Bảo trì đường truyền + nguồn (chỉ lúc rảnh)
+    # ----------------------------------------------------------
+
+    def _check_power(self):
+        """Log khi Pi sụt áp/bị giảm xung. Sụt áp lặp lại làm hỏng thẻ SD (CLAUDE.md)."""
+        try:
+            out = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True,
+                                 text=True, timeout=2).stdout
+            value = int(out.strip().split("=")[1], 16)
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            return   # không phải Pi / không có vcgencmd
+        if value == self._last_throttled:
+            return   # chỉ log khi trạng thái đổi, tránh spam mỗi nhịp
+        self._last_throttled = value
+        if value & _THR_UNDERVOLT_NOW:
+            log.error("[Power] Pi ĐANG SỤT ÁP (<4.63V) — kiểm tra buck #1 (5.2V), dây, cáp USB-C "
+                      "(get_throttled=0x%x)", value)
+        elif value & _THR_THROTTLED_NOW:
+            log.warning("[Power] Pi đang bị giảm xung (nóng hoặc thiếu nguồn) (get_throttled=0x%x)", value)
+        elif value & _THR_UNDERVOLT_SEEN:
+            log.warning("[Power] Pi từng sụt áp từ lúc boot (hiện đã hết) — kiểm tra nguồn "
+                        "(get_throttled=0x%x)", value)
+        else:
+            log.info("[Power] Nguồn Pi ổn (get_throttled=0x%x)", value)
+
+    def _maintain_link(self):
+        """Gọi mỗi nhịp rảnh của worker: nối lại serial nếu rớt, PING định kỳ, kiểm tra nguồn.
+
+        Không bao giờ chạy giữa chu kỳ nên không phá lệnh đang chờ. Mất UART giữa chu kỳ
+        thì chu kỳ đó hết timeout trước (MechanicalError), rồi mới tới đây nối lại.
+        """
+        now = time.monotonic()
+        if self.esp32.reconnect_needed or not self.esp32.is_open:
+            if now - self._last_link_try < _RECONNECT_BACKOFF_S:
+                return
+            self._last_link_try = now
+            if self.esp32.reconnect():
+                log.info("[System] Đã nối lại cổng serial ESP32")
+                self._ping_fails = 0
+                self._last_heartbeat = now
+            return
+
+        if now - self._last_heartbeat < _HEARTBEAT_S:
+            return
+        self._last_heartbeat = now
+        self._check_power()
+        if self.esp32.ping():
+            self._ping_fails = 0
+            return
+        self._ping_fails += 1
+        level = logging.ERROR if self._ping_fails >= _PING_FAIL_ALERT else logging.WARNING
+        log.log(level, "[ESP32] PING không có ALIVE (%d lần liên tiếp) — kiểm tra dây UART/GND và nguồn ESP32",
+                self._ping_fails)
+
     def _worker_loop(self):
         while self._running:
             if not self._object_event.wait(timeout=0.5):
+                try:
+                    self._maintain_link()
+                except Exception:
+                    log.exception("[System] Lỗi khi bảo trì đường truyền")
                 continue
             self._object_event.clear()
             if self._faulted:
@@ -310,12 +387,20 @@ class WasteDetectorSystem:
     def run(self):
         self._running = True
 
+        # systemd dừng dịch vụ bằng SIGTERM — biến thành KeyboardInterrupt để _shutdown() chạy
+        # (đóng camera/LED/serial) thay vì bị giết ngang.
+        def _on_sigterm(signum, frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
         log.info("=" * 50)
         log.info("  MÁY PHÂN LOẠI RÁC THÔNG MINH")
         log.info("=" * 50)
 
+        self._check_power()
         if not self.esp32.connect():
-            log.warning("[System] Không kết nối được ESP32 — chạy ở chế độ hạn chế")
+            log.warning("[System] Không kết nối được ESP32 — chạy ở chế độ hạn chế, "
+                        "sẽ tự thử lại mỗi %.0fs", _RECONNECT_BACKOFF_S)
         if not self.camera_classifier.available:
             log.warning("[System] Camera classifier KHÔNG khả dụng — phân loại chỉ bằng âm thanh")
 

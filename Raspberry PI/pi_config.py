@@ -5,7 +5,8 @@ pi_config.py — Hằng số và cấu hình toàn hệ thống Raspberry Pi
 # ============================================================
 # Serial UART → ESP32
 # ============================================================
-ESP32_PORT     = '/dev/ttyS0'   # GPIO 14/15 (UART0) — enable_uart=1 in /boot/config.txt
+ESP32_PORT     = '/dev/serial0' # GPIO 14/15 — alias tự trỏ đúng cổng (ttyS0 hoặc ttyAMA0).
+                                # Cần enable_uart=1 trong /boot/firmware/config.txt (raspi-config làm hộ)
 ESP32_BAUDRATE = 115200
 ESP32_TIMEOUT  = 5.0            # giây chờ response mặc định
 

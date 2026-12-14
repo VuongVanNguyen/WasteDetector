@@ -1,0 +1,37 @@
+# systemd unit — tự chạy main_controller.py khi Pi boot, tự khởi động lại nếu chết.
+#
+# Cài (trên Pi, chạy trong thư mục "Raspberry PI"):
+#   sed "s|__USER__|$USER|g" wastedetector.service | sudo tee /etc/systemd/system/wastedetector.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now wastedetector
+#
+# Xem log:   journalctl -u wastedetector -f
+# Dừng/chạy: sudo systemctl stop|start|restart wastedetector
+# Tắt autostart: sudo systemctl disable wastedetector
+#
+# Giả định: code ở /home/__USER__/WasteDetector/Raspberry PI và venv tên .venv nằm cạnh
+# main_controller.py. Khác đường dẫn thì sửa 2 dòng ExecStart. Không đặt WorkingDirectory
+# vì đường dẫn có dấu cách; code tự định vị file qua __file__ nên không cần.
+#
+# Khi đang tinh chỉnh/calibrate bằng tay (pi_camera_classifier.py, pi_audio_classifier.py)
+# phải `sudo systemctl stop wastedetector` trước — camera, mic và LED chỉ một tiến trình
+# dùng được.
+
+[Unit]
+Description=WasteDetector — Pi orchestrator (AI + FFT + ESP32 UART)
+After=multi-user.target
+
+[Service]
+Type=simple
+User=__USER__
+SupplementaryGroups=dialout gpio audio video
+Environment=PYTHONUNBUFFERED=1
+ExecStart="/home/__USER__/WasteDetector/Raspberry PI/.venv/bin/python" "/home/__USER__/WasteDetector/Raspberry PI/main_controller.py"
+Restart=on-failure
+RestartSec=5
+# SIGTERM → main_controller đóng camera/LED/serial rồi thoát
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

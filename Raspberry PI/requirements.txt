@@ -1,4 +1,5 @@
-opencv-python
+# headless: Pi không màn hình, bản opencv-python thường báo thiếu libGL.so.1 trên OS Lite
+opencv-python-headless
 numpy
 scipy
 sounddevice
@@ -11,3 +12,6 @@ Pillow
 PyYAML
 # picamera2 KHÔNG cài bằng pip — dùng bản apt có sẵn trên Pi OS (python3-picamera2).
 # Chạy trong venv thì tạo venv bằng --system-site-packages.
+# Gói apt cần thêm: libportaudio2 (sounddevice), alsa-utils, python3-lgpio.
+# Sau khi pip install, kiểm tra: python -c "import picamera2, cv2, openvino"
+# Nếu picamera2 báo lỗi numpy ABI: cài numpy/scipy bằng apt thay vì pip.

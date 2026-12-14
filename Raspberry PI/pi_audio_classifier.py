@@ -71,7 +71,7 @@ class ESP32AudioClassifier:
         self.sustain_metal_boost = 1.2
         self.clip_penalty = 0.7           # nhân confidence khi tín hiệu bị clip
         self.min_band_width_hz = 200.0    # dải calibrate hẹp nhất cho phép
-        self.manual_window_s = 1.0        # cửa sổ thu khi gõ TAY (Mode 1/2) — người không bấm kịp AUDIO_WINDOW_S
+        self.manual_window_s = 1.0        # cửa sổ thu khi gõ TAY (test Mode 1) — người không bấm kịp AUDIO_WINDOW_S
         self.knock_min_gap_ratio = 0.5    # 2 va đập cách nhau ≥ 0.5 × KNOCK_INTERVAL_S
         self.knock_rel_height = 0.3       # đỉnh < 30% đỉnh mạnh nhất chuỗi → không phải va đập
 
@@ -311,17 +311,16 @@ class ESP32AudioClassifier:
         self._seq_buffer = None
         self._seq_frames = 0
 
-    def finish_sequence(self) -> list[tuple[int, float]]:
-        """Dừng thu, tách va đập, phân loại từng lần gõ → [(type, conf), ...].
+    def finish_sequence_segments(self) -> list:
+        """Dừng thu, tách va đập → list đoạn THÔ theo thời gian (chưa phân loại).
 
-        Gọi sau KNOCK_DONE cuối (hoặc khi chờ nó timeout). Không bao giờ
-        raise — lỗi trả [] để fusion tự bù bằng camera.
+        Dùng cho hiệu chuẩn (calibrate_servo.py) cần đặc trưng từng cú gõ.
+        Không bao giờ raise — lỗi trả [].
         """
         if self._seq_stream is None or self._seq_buffer is None:
             log.error("[Audio] finish_sequence khi chưa start_sequence thành công.")
             return []
 
-        t0 = time.monotonic()
         self._stop_stream()
         audio = self._seq_buffer[:self._seq_frames]
         count = self._seq_count
@@ -331,7 +330,22 @@ class ESP32AudioClassifier:
             log.warning("[Audio] Buffer overflow khi thu — có thể đã mất mẫu.")
 
         try:
-            segments = self.split_knocks(audio, count)
+            return self.split_knocks(audio, count)
+        except Exception as e:
+            log.error("[Audio] Tách va đập lỗi: %s", e)
+            return []
+
+    def finish_sequence(self) -> list[tuple[int, float]]:
+        """Dừng thu, tách va đập, phân loại từng lần gõ → [(type, conf), ...].
+
+        Gọi sau KNOCK_DONE cuối (hoặc khi chờ nó timeout). Không bao giờ
+        raise — lỗi trả [] để fusion tự bù bằng camera.
+        """
+        t0 = time.monotonic()
+        count = self._seq_count
+        segments = self.finish_sequence_segments()
+
+        try:
             results = []
             for seg in segments:
                 waste_type, confidence, _ = self.classify(seg)
@@ -400,45 +414,18 @@ class ESP32AudioClassifier:
                 lo = hi - width
         return (float(lo), float(hi))
 
-    def calibrate(self, waste_type, num_samples=10):
-        """Gõ TAY num_samples lần vào 1 loại vật liệu → cập nhật dải tần + lưu file.
+    def apply_calibration(self, waste_type, samples):
+        """Từ các mẫu đã đo của 1 loại vật liệu → cập nhật dải tần + lưu file.
 
-        Trả True nếu calibrate xong, False nếu thiết bị thu âm lỗi.
+        samples: list dict {'dominant_freq', 'sustain_time', 'energy_bands'} — mỗi phần tử là
+        đặc trưng của MỘT cú gõ (lấy từ analyze_fft). Mẫu thu bằng servo thật ở calibrate_servo.py.
+        Trả dict {'avg_freq', 'std_freq', 'freq_range', 'avg_sustain'}. Raise ValueError nếu
+        waste_type không hợp lệ hoặc không có mẫu nào.
         """
         if waste_type not in _AUDIO_TYPES:
             raise ValueError(f"waste_type không hợp lệ: {waste_type!r}")
-        num_samples = max(1, int(num_samples))
-
-        name = WASTE_NAMES[waste_type]
-        print(f"\n=== CALIBRATE: {name} ===")
-        print(f"Chuẩn bị gõ {num_samples} lần vào vật liệu {name}")
-
-        samples = []
-        while len(samples) < num_samples:
-            input(f"\nMẫu {len(samples) + 1}/{num_samples} - Nhấn Enter rồi gõ "
-                  f"(trong {self.manual_window_s:.1f}s)...")
-            audio = self.record_knock(self.manual_window_s)
-            if audio.size == 0:
-                print("  Lỗi thiết bị thu âm — dừng calibrate.")
-                return False
-
-            # Mẫu im lặng / bị clip làm lệch trung bình → bỏ, thu lại.
-            status = self.check_audio_confidence(audio)
-            if status == AUDIO_SILENT:
-                print("  Không thu được tiếng gõ — thử lại.")
-                continue
-            if status == AUDIO_CLIPPED:
-                print("  Tín hiệu bị clip — gõ nhẹ hơn hoặc giảm gain mic, thử lại.")
-                continue
-
-            analysis = self.analyze_fft(audio)
-            samples.append({
-                'dominant_freq': analysis['dominant_freq'],
-                'sustain_time': analysis['sustain_time'],
-                'energy_bands': {str(k): v for k, v in analysis['energy_bands'].items()},
-            })
-            print(f"  Tần số: {analysis['dominant_freq']:.1f} Hz, "
-                  f"Sustain: {analysis['sustain_time']:.3f}s")
+        if not samples:
+            raise ValueError("apply_calibration: không có mẫu nào")
 
         freqs = np.array([s['dominant_freq'] for s in samples])
         avg_freq = float(np.mean(freqs))
@@ -446,12 +433,8 @@ class ESP32AudioClassifier:
         freq_range = self._make_band(avg_freq, std_freq)
         avg_sustain = float(np.mean([s['sustain_time'] for s in samples]))
 
-        print(f"\n>> Trung bình tần số: {avg_freq:.1f} ± {std_freq:.1f} Hz")
-        print(f">> Dải áp dụng:       {freq_range[0]:.0f} – {freq_range[1]:.0f} Hz")
-        print(f">> Sustain trung bình: {avg_sustain:.3f}s")
-
         self.calibration_data[str(waste_type)] = {
-            'name': name,
+            'name': WASTE_NAMES[waste_type],
             'avg_freq': avg_freq,
             'std_freq': std_freq,
             'freq_range': list(freq_range),
@@ -460,7 +443,8 @@ class ESP32AudioClassifier:
         }
         self.freq_ranges[waste_type] = freq_range   # áp dụng ngay, không chờ load lại
         self.save_calibration()
-        return True
+        return {'avg_freq': avg_freq, 'std_freq': std_freq,
+                'freq_range': freq_range, 'avg_sustain': avg_sustain}
 
     def measure_noise_floor(self, duration_s=5.0):
         """Thu duration_s giây nhiễu nền (KHÔNG gõ) → {"rms", "peak", "threshold"}.
@@ -579,27 +563,14 @@ if __name__ == "__main__":
     print(f"noise_min_threshold hiện tại: {classifier.noise_min_threshold:.4f}")
 
     print("\n=== CHỌN CHẾ ĐỘ ===")
-    print("1. Test phân loại (gõ và nhận diện)")
-    print("2. Calibrate từng loại vật liệu")
+    print("(Hiệu chuẩn dải tần: dùng calibrate_servo.py — servo gõ thật, không gõ tay)")
+    print("1. Test phân loại (gõ tay và nhận diện)")
     print("3. Đo nhiễu nền, đề xuất noise_threshold")
-    print(f"4. Thử chuỗi {KNOCK_COUNT} lần gõ (thu liên tục như vận hành thật)")
-    choice = input("Chọn (1/2/3/4): ").strip()
+    print(f"4. Thử chuỗi {KNOCK_COUNT} lần gõ (thu liên tục như vận hành thật, gõ tay)")
+    choice = input("Chọn (1/3/4): ").strip()
 
     try:
-        if choice == '2':
-            print("\nCalibrate từng loại:")
-            for wtype in (WASTE_METAL, WASTE_GLASS, WASTE_PLASTIC, WASTE_PAPER):
-                name = WASTE_NAMES[wtype]
-                if input(f"\nCalibrate {name}? (y/n): ").strip().lower() != 'y':
-                    continue
-                try:
-                    num = int(input("Số mẫu (khuyến nghị 10): ").strip() or "10")
-                except ValueError:
-                    num = 10
-                if not classifier.calibrate(wtype, num):
-                    break
-
-        elif choice == '3':
+        if choice == '3':
             input("\nGiữ môi trường như lúc vận hành (đèn, quạt...), KHÔNG gõ. "
                   "Nhấn Enter để đo 5s...")
             result = classifier.measure_noise_floor(5.0)

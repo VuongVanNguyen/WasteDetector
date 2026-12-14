@@ -15,11 +15,11 @@ VAI TRÒ TRONG HỆ THỐNG
 
 KÊNH VẬT LÝ
 -----------
-- Pi GPIO 14 (TX, /dev/ttyS0) → ESP32 GPIO 16 (RX2)
-- Pi GPIO 15 (RX, /dev/ttyS0) → ESP32 GPIO 17 (TX2)
+- Pi GPIO 14 (TX, /dev/serial0) → ESP32 GPIO 16 (RX2)
+- Pi GPIO 15 (RX, /dev/serial0) → ESP32 GPIO 17 (TX2)
 - GND chung BẮT BUỘC.
 - Cả 2 đều logic 3.3V → KHÔNG dùng level shifter.
-- Trước khi chạy: `enable_uart=1` trong /boot/config.txt + tắt serial
+- Trước khi chạy: `enable_uart=1` trong /boot/firmware/config.txt + tắt serial
   console bằng raspi-config (nếu chưa đã làm khi setup).
 
 
@@ -239,7 +239,7 @@ class ESP32Comm:
             self._ser.reset_output_buffer()
         except serial.SerialException as e:
             log.error("[ESP32] Không mở được serial '%s': %s", self._port, e)
-            log.error("[ESP32] Kiểm tra: ls -l /dev/ttyS0  và  sudo usermod -aG dialout $USER")
+            log.error("[ESP32] Kiểm tra: ls -l /dev/serial0  và  sudo usermod -aG dialout $USER")
             self._ser = None
             return False
 
@@ -270,6 +270,21 @@ class ESP32Comm:
             except Exception:
                 pass
             self._ser = None
+
+    @property
+    def is_open(self) -> bool:
+        """Cổng serial đang mở (chưa nói gì tới việc ESP32 có trả lời)."""
+        return self._ser is not None and self._ser.is_open
+
+    def reconnect(self) -> bool:
+        """Đóng hẳn rồi mở lại cổng + reader thread. Trả như connect().
+
+        Gọi từ worker thread lúc rảnh (main_controller._maintain_link), không bao giờ
+        giữa chu kỳ: reader thread cũ bị join, callback on_event giữ nguyên.
+        """
+        log.warning("[ESP32] Kết nối lại %s ...", self._port)
+        self.disconnect()
+        return self.connect()
 
     def ping(self) -> bool:
         """Gửi PING, chờ ALIVE tối đa _PING_TIMEOUT giây. Trả True nếu OK."""
@@ -316,8 +331,10 @@ class ESP32Comm:
             with self._send_lock:
                 self._ser.write(line.encode('utf-8'))
                 self._ser.flush()
-        except serial.SerialException as e:
+        except (serial.SerialException, OSError) as e:
+            # Cổng rớt (rút dây / ESP32 reset kéo theo USB-TTL…) → nhờ main_controller nối lại
             log.error("[ESP32] Lỗi serial khi gửi %r: %s", payload, e)
+            self.reconnect_needed = True
 
     def _reader_loop(self):
         """Daemon thread: đọc và dispatch event JSON từ ESP32."""
@@ -358,7 +375,7 @@ class ESP32Comm:
                             self.on_event(event)
                         except Exception as e:
                             log.error("[ESP32] on_event raised: %s", e)
-            except serial.SerialException as e:
+            except (serial.SerialException, OSError) as e:
                 log.error("[ESP32] Lỗi serial trong reader: %s", e)
                 break  # main_controller phát hiện qua reconnect_needed
             except Exception as e:

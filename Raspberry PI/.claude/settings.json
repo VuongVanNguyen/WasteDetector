@@ -18,7 +18,32 @@
       "PowerShell(Get-Content \"$env:USERPROFILE\\\\.platformio\\\\packages\\\\framework-arduinoespressif32\\\\package.json\" | Select-String '\"version\"'; Select-String -Path \"$env:USERPROFILE\\\\.platformio\\\\packages\\\\framework-arduinoespressif32\\\\cores\\\\esp32\\\\esp32-hal-gpio.c\" -Pattern \"ARDUINO_ISR_FLAG|esp_intr_alloc|gpio_isr_register\" | Select-Object -First 5)",
       "PowerShell(cd D:\\\\Projects\\\\WasteDetector\\\\WasteDetector_ESP32; & \"$env:USERPROFILE\\\\.platformio\\\\penv\\\\Scripts\\\\pio.exe\" run -e test_motor_ir -e test_full_cycle -e esp32dev 2>&1 | Select-String -Pattern \"error|warning: |SUCCESS|FAILED|Environment\" | Select-Object -First 60)",
       "PowerShell(& \"$env:USERPROFILE\\\\.platformio\\\\penv\\\\Scripts\\\\pio.exe\" run -e test_motor_ir -e test_full_cycle -e esp32dev 2>&1 | Select-String -Pattern \"error|warning: |Environment|SUCCESS  |FAILED\" | Select-Object -First 40)",
-      "PowerShell(& \"$env:USERPROFILE\\\\.platformio\\\\penv\\\\Scripts\\\\pio.exe\" run -e test_motor_ir -e test_full_cycle -e esp32dev 2>&1 | Select-String -Pattern \"error|warning: |Environment|SUCCESS  |FAILED\" | Select-Object -First 40; Select-String -Path src\\\\motion.cpp -Pattern \"static int seekDir\" -Context 0,2)"
+      "PowerShell(& \"$env:USERPROFILE\\\\.platformio\\\\penv\\\\Scripts\\\\pio.exe\" run -e test_motor_ir -e test_full_cycle -e esp32dev 2>&1 | Select-String -Pattern \"error|warning: |Environment|SUCCESS  |FAILED\" | Select-Object -First 40; Select-String -Path src\\\\motion.cpp -Pattern \"static int seekDir\" -Context 0,2)",
+      "Bash(cd /d/Projects/WasteDetector/WasteDetector_ESP32/src && rm -v test_hcsr04.cpp test_motor_free.cpp test_full_cycle.cpp test_motor_ir.cpp test_servo.cpp && ls)",
+      "Bash(python \"C:/Users/NVVuong/AppData/Local/temp/claude/e5ae0be0bda779e3/a75bebb6-db04-49f4-8194-906f58103869/scratchpad/update_claude_md.py\" CLAUDE.md)",
+      "Bash(python \"C:/Users/NVVuong/AppData/Local/temp/claude/e5ae0be0bda779e3/a75bebb6-db04-49f4-8194-906f58103869/scratchpad/step3.py\")",
+      "Bash(python \"C:/Users/NVVuong/AppData/Local/temp/claude/e5ae0be0bda779e3/a75bebb6-db04-49f4-8194-906f58103869/scratchpad/step4.py\")",
+      "Bash(wc -l src/*.cpp include/*.h)",
+      "Bash(python -I -c \"import sys; sys.path.insert\\(0,'.'\\); import runpy; runpy.run_path\\('pi_classifier_fusion.py', run_name='__main__'\\)\")",
+      "Bash(PYTHONIOENCODING=utf-8 python -I -c \"import sys; sys.path.insert\\(0,'.'\\); import runpy; runpy.run_path\\('pi_classifier_fusion.py', run_name='__main__'\\)\")",
+      "Bash(python -I -X utf8 -c \"import sys; sys.path.insert\\(0,'.'\\); import runpy; runpy.run_path\\('pi_classifier_fusion.py', run_name='__main__'\\)\")",
+      "Bash(python -I -X utf8 -m py_compile main_controller.py pi_communication.py pi_config.py)",
+      "Bash(git checkout *)",
+      "PowerShell(ping -n 1 -w 1500 wastebin.local; \"-----\"; Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.State -ne 'Unreachable' -and $_.LinkLayerAddress -match '^\\(DC-A6-32|D8-3A-DD|E4-5F-01|2C-CF-67|B8-27-EB|28-CD-C1\\)' } | Select-Object IPAddress, LinkLayerAddress, State; \"-----\"; Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object InterfaceAlias, @{n='IP';e={$_.IPv4Address.IPAddress}}, @{n='Gateway';e={$_.IPv4DefaultGateway.NextHop}})",
+      "PowerShell(Test-NetConnection -ComputerName 192.168.137.128 -Port 22 -WarningAction SilentlyContinue)",
+      "Read(//c/Users/NVVuong/.ssh/**)",
+      "PowerShell(Get-ChildItem \"$env:LOCALAPPDATA\\\\Raspberry Pi\" -Recurse -File -ErrorAction SilentlyContinue | Select-Object FullName, Length, LastWriteTime)",
+      "PowerShell(ssh-keygen -R 192.168.137.128 2>&1)",
+      "PowerShell(ssh-keygen -R wastebin.local 2>&1)",
+      "PowerShell(Get-ChildItem \"d:\\\\Projects\\\\WasteDetector\\\\Raspberry PI\\\\models\" -Recurse -File | Select-Object @{n='File';e={$_.Name}}, @{n='MB';e={[math]::Round\\($_.Length/1MB,2\\)}})",
+      "Bash(python -I -X utf8 -m py_compile calibrate_servo.py pi_audio_classifier.py)",
+      "Bash(python -I -X utf8 -c \"import numpy, scipy; print\\('numpy', numpy.__version__, 'scipy', scipy.__version__\\)\")",
+      "Bash(python -I -X utf8 -c \"import sounddevice\")",
+      "Bash(python -I -X utf8 -c \"import serial\")",
+      "Bash(arp -a)"
+    ],
+    "additionalDirectories": [
+      "C:\\Users\\NVVuong\\.ssh"
     ]
   }
 }

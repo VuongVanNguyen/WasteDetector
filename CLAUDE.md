@@ -5,7 +5,7 @@
 Hệ thống tự động phân loại rác thành 4 loại: Nhựa, Thủy tinh, Giấy, Kim loại.
 
 **Lớp 1 — SBC: Raspberry Pi 4**
-- Xử lý AI/Vision (OpenCV + TFLite) — **chỉ phân loại LOẠI vật**, không phát hiện sự hiện diện
+- Xử lý AI/Vision (picamera2 + OpenVINO, model **YOLO26n-cls**) — **chỉ phân loại LOẠI vật**, không phát hiện sự hiện diện
 - Phân tích FFT âm thanh (NumPy/SciPy)
 - Ra quyết định phân loại, điều phối toàn hệ thống
 - Giao tiếp xuống ESP32: **UART Serial2 — JSON — 115200 baud**
@@ -14,7 +14,7 @@ Hệ thống tự động phân loại rác thành 4 loại: Nhựa, Thủy tinh
 **Lớp 2 — MCU: ESP32 Dev Module** (thay thế 2× Arduino Nano cũ)
 - Điều khiển toàn bộ cơ cấu cơ học và cảm biến real-time
 - FreeRTOS Dual-core:
-  - **Core 1** (Priority 2): Servo SG90/MG90S, Motor DRV8871, Interrupt TCRT5000
+  - **Core 1** (Priority 2): Servo SG90/MG90S, Motor DRV8871, Interrupt TCRT5000, nút DỪNG/JOG tay
   - **Core 0** (Priority 1): UART ↔ Pi 4, HC-SR04 polling
 
 ---
@@ -34,6 +34,7 @@ Hệ thống tự động phân loại rác thành 4 loại: Nhựa, Thủy tinh
 | Servo gõ | SG90 | Gõ vật thể tạo âm thanh |
 | Servo cửa | MG90S | Mở/đóng cửa trượt đáy ống |
 | Motor xoay ống | GA25-370 (12V DC) | Xoay ống trụ PVC đến đúng ngăn |
+| Nút nhấn tay (tuỳ chọn) | 3× nút nhả tự về | DỪNG KHẨN / quay CW / quay CCW — firmware đã viết sẵn, chưa lắp cũng chạy bình thường |
 | Driver motor | **DRV8871** | H-Bridge điều khiển GA25-370 (giới hạn dòng 3.6A) |
 | Nguồn chính | Adapter 12V / 4A (48W) | Nguồn duy nhất — tối thiểu 3A |
 | Buck #1 | **XL4015** (12V→5V, 5A, có tản nhiệt) | Cấp riêng cho Raspberry Pi 4 |
@@ -122,7 +123,7 @@ Mọi adapter 12V bán hiện nay đều là **switching**, nhẹ 150-250g — l
 
 Cáp USB mang **dữ liệu** và **điện** trên hai đường riêng — tách được. Cấp 5.2V từ buck vào VIN, đồng thời cắm USB laptop để nạp code và xem serial monitor; nguồn ngoài cao hơn 5.00V của cổng USB nên USB không đóng góp dòng.
 
-> ⚠️ Cổng USB laptop chỉ cho 500mA (USB 2.0) / 900mA (USB 3.0), trong khi SG90+MG90S lúc giật rút 1.2-1.5A. Nuôi cơ cấu bằng USB laptop sẽ làm polyfuse của cổng ngắt bảo vệ → servo tịt từng lúc. **Không calibrate bất kỳ thông số nào** (`IR_THRESHOLD`, `MOTOR_SPEED`, θ_lag, ngưỡng FFT) khi còn chạy bằng nguồn USB — số đo sẽ sai và phải làm lại.
+> ⚠️ Cổng USB laptop chỉ cho 500mA (USB 2.0) / 900mA (USB 3.0), trong khi SG90+MG90S lúc giật rút 1.2-1.5A. Nuôi cơ cấu bằng USB laptop sẽ làm polyfuse của cổng ngắt bảo vệ → servo tịt từng lúc. **Không calibrate bất kỳ thông số nào** (ngưỡng biến trở LM393, `MOTOR_SPEED`, θ_lag, ngưỡng FFT) khi còn chạy bằng nguồn USB — số đo sẽ sai và phải làm lại.
 
 Để mô phỏng Pi mà không cần Pi thật: module **USB-TTL CP2102/CH340** nối vào UART2 (TX→GPIO16, RX→GPIO17, chung GND), gửi JSON thật từ terminal. Cách này test đúng firmware production, không cấp điện cho ESP32.
 
@@ -140,7 +141,8 @@ Cáp USB mang **dữ liệu** và **điện** trên hai đường riêng — tá
 | GND nguồn | `POWER −` | Về điểm sao tại cực âm adapter |
 | — | `MOTOR 1` / `MOTOR 2` | Hai dây motor GA25-370 |
 
-> **GPIO 27 nay BỎ TRỐNG.** DRV8871 không có chân enable — PWM đánh thẳng vào
+> **GPIO 27 không còn là ENA** (nay dành cho nút DỪNG KHẨN — xem mục "3 nút điều
+> khiển tay"). DRV8871 không có chân enable — PWM đánh thẳng vào
 > hai chân chiều, nên mỗi chân cần **một kênh LEDC riêng**
 > (`MOTOR_LEDC_CH_IN1` = 4, `MOTOR_LEDC_CH_IN2` = 5).
 >
@@ -153,9 +155,9 @@ Cáp USB mang **dữ liệu** và **điện** trên hai đường riêng — tá
 >
 > ⚠️ Chân đã gắn LEDC thì `digitalWrite` **không còn tác dụng** — LEDC chiếm
 > quyền điều khiển chân qua GPIO matrix. Mọi thao tác chiều/phanh/thả trôi phải
-> dùng `ledcWrite`. Hệ quả: `test_motor_ir.cpp` **không phanh trong ISR** được
-> nữa (`ledcWrite` không an toàn trong ISR); ISR chỉ đặt cờ, task phanh ở nhịp
-> poll kế tiếp (≤ 2ms).
+> dùng `ledcWrite`. Hệ quả: ISR trong `motion.cpp` **không phanh** được (`ledcWrite`
+> không an toàn trong ISR); ISR chỉ ghi sự kiện IR vào hàng đợi, task phanh ở
+> nhịp poll kế tiếp (≤ 2ms).
 
 > **Vì sao đổi driver:** L298N Mini cũ chết **cả hai kênh**. Đo lúc chạy lệnh:
 > `IN1=3.11V`, `IN2=0.1V`, `ENA=3.11V` (đúng tổ hợp quay), `VMS=12V`, rail 5V
@@ -177,7 +179,7 @@ Cáp USB mang **dữ liệu** và **điện** trên hai đường riêng — tá
 ### ESP32 → Servo SG90 (gõ vật thể)
 | ESP32 GPIO | Servo Pin | Chức năng |
 |------------|-----------|-----------|
-| GPIO 18 | Signal (PWM) | LEDC Channel 0 — 50Hz |
+| GPIO 22 | Signal (PWM) | LEDC Channel 0 — 50Hz (trước là GPIO 18 — đường tín hiệu chập chờn, đã bỏ) |
 | 5V | VCC | Nguồn servo |
 | GND | GND | Chung mass |
 
@@ -199,15 +201,6 @@ Cáp USB mang **dữ liệu** và **điện** trên hai đường riêng — tá
 | GND | GND | Chung mass |
 Xám - Tím - Dương - Lá
 
-> ⚠️ **TCRT5000 là module 5V** — hạ xuống 3.3V làm dòng qua LED hồng ngoại tụt
-> mạnh, tín hiệu phản xạ yếu đi và cảm biến trở nên chập chờn. Cấp 5V.
->
-> DO của LM393 là **open-collector**, mức HIGH hoàn toàn nhờ trở kéo trên module
-> lên 5V. Nối thẳng vào GPIO sẽ bị diode ESD của ESP32 ghim xuống còn **~3.7-4V**
-> — đo VOM ra con số này là bình thường, không phải chân thả nổi. Nhưng khi đó
-> chân đang gánh dòng ngược vào rail 3.3V liên tục, nên nên lắp **voltage divider
-> (10kΩ + 20kΩ) trên cả 4 đường DO**, giống chân ECHO của HC-SR04.
->
 > LM393 **không có hysteresis**: nếu ống đứng ngay rìa vùng nhận, DO rung liên
 > tục. Vặn biến trở trên module cho ngưỡng lệch hẳn khỏi điểm đứng yên.
 
@@ -249,9 +242,6 @@ Số GPIO tự nó không mang nghĩa gì — vai được gán bằng `#define`
 
 - Cả 4 chân phải **≥ GPIO32** — ISR trong `motion.cpp` đọc mức chân qua
   `GPIO_IN1_REG` (mảng `STATION_BIT[]`). `static_assert` chặn ngay lúc build.
-  Giới hạn này áp cho **mọi** env dùng `motion.cpp`: `esp32dev` (production),
-  `test_motor_ir`, `test_full_cycle`. Chỉ `test_motor_simple.cpp` giữ ISR riêng
-  bằng `digitalRead` nên không bị ràng buộc.
 - Quỹ chân khả dụng: **32, 33, 34, 35, 36, 39**. GPIO 37/38 có trong chip nhưng
   không ra header trên ESP32 DevKit — khai báo sẽ build được mà không có chân để cắm.
 - GPIO 36/39 (SENSOR_VP/VN) có erratum sinh xung giả ~80ns khi RTC/SAR-ADC đọc.
@@ -259,15 +249,23 @@ Số GPIO tự nó không mang nghĩa gì — vai được gán bằng `#define`
   `irRejected` tăng), nhưng nên để dành 36/39 làm phương án dự phòng.
 
 > ⚠️ **Cắm sai mà không sửa `#define` KHÔNG chỉ là in sai tên** — nó phá chống
-> xoắn. Kiểm tra trước khi chạy motor: flash `test_motor_simple`, lệnh `m`
-> (motor TẮT), xoay ống **bằng tay** tới từng ngăn, xem dòng nào hiện dấu `*`.
-> Đứng ở ngăn Nhựa mà thấy `Thuy tinh(GPIO35)=0*` là `#define` sai.
+> xoắn. Kiểm tra trước khi chạy motor: **KHÔNG cấp 12V cho DRV8871**, đặt ống
+> **bằng tay** đúng từng ngăn rồi reset ESP32 và xem serial monitor — dòng
+> `[VI TRI] Dang o <tên ngăn>` phải khớp ngăn thật (đứng ở Nhựa mà in
+> `Thuy tinh(HOME)` là `#define` sai). Sau đó boot-home sẽ báo lỗi vì motor không
+> có điện — bình thường (mỗi lần reset chỉ tính 1 lỗi, chưa đủ chốt FAULT). Có thể
+> gặp FAULT do gợi ý NVS khi đặt ống ở Nhựa/Kim loại; xong việc đặt ống về
+> Thủy tinh rồi reset để gỡ. *(Quy trình này chưa được thử trên máy thật.)*
 
 **Thứ tự quanh ống thì KHÔNG tự do.** Mọi số học vị trí chạy trên **chỉ số
-STATION**, lấy từ mảng `STATION_POS[]` ở đầu `motion.cpp`:
+STATION**, lấy từ bảng `STATION[]` ở đầu `motion.cpp`:
 
 ```c
-static constexpr int STATION_POS[4] = { WASTE_METAL, WASTE_PAPER, WASTE_GLASS, WASTE_PLASTIC };
+struct Station { int pos; int twistDeg; int pin; };
+static constexpr Station STATION[4] = {
+    { WASTE_METAL, +180, PIN_IR_METAL }, { WASTE_PAPER, +90, PIN_IR_PAPER },
+    { WASTE_GLASS,   0,  PIN_IR_GLASS }, { WASTE_PLASTIC, -90, PIN_IR_PLASTIC },
+};
 
 dir       = (idxTarget > idxCur) ? MOTOR_DIR_CCW : MOTOR_DIR_CW;
 crossings = abs(idxTarget - idxCur);
@@ -281,15 +279,14 @@ Hệ quả cơ khí bắt buộc:
 3. **Thủy tinh là HOME** — slot thứ 3, xoắn 0°. Dây cáp phải dress **thẳng hoàn
    toàn** khi ống đứng ở đây.
 
-Hoán vị vật lý khác đi mà không sửa `STATION_POS[]` → `runMove` chọn sai chiều
+Hoán vị vật lý khác đi mà không sửa bảng `STATION[]` → `runMove` chọn sai chiều
 và ống lao vào vùng cấm. Hệ bắt được chuyện đó: cạnh IR không đúng station kế
 tiếp → phanh ngay ở cạnh ĐẦU TIÊN (`sequenceError`), và dừng ở đầu mút bên kia
 → chốt FAULT.
 
-> Muốn đổi thứ tự lắp: sửa **duy nhất** ba mảng `STATION_POS[]`,
-> `STATION_TWIST_DEG[]`, `STATION_PIN[]` đầu `motion.cpp`. Chiều quay, số cảm biến phải vượt, và toàn bộ
-> kiểm tra bảo vệ đều suy ra từ hai mảng đó — không còn chỗ nào làm số học trên
-> mã loại rác nữa.
+> Muốn đổi thứ tự lắp: sửa **duy nhất** bảng `STATION[]` (cột `pos`, `twistDeg`,
+> `pin`) đầu `motion.cpp`. Chiều quay, số cảm biến phải vượt, và toàn bộ kiểm tra
+> bảo vệ đều suy ra từ bảng đó — không còn chỗ nào làm số học trên mã loại rác nữa.
 
 #### Lắp CW hay CCW đều chạy — chỉ `MOTOR_DIR_INVERTED` phải đúng
 
@@ -306,21 +303,20 @@ Nên **lắp theo chiều tay nào cũng chạy**. Chỉ có đúng một bit ph
 
 **Cách dò `MOTOR_DIR_INVERTED` an toàn nhất khi dây đã lắp:**
 
-1. Flash `test_motor_ir`. Ống tự về HOME (Thủy tinh) lúc boot.
-2. Bấm `'3'` (sang Giấy) — `dir = CW`, vượt 1 cảm biến.
+1. Flash firmware production. Ống tự về HOME (Thủy tinh) lúc boot.
+2. Gửi `{"cmd":"ROTATE","target":3}` qua UART2 (USB-TTL CP2102/CH340 giả lập Pi,
+   xem mục "Khi test không có Pi") — sang Giấy, `dir = CW`, vượt 1 cảm biến.
 3. Ống tới **Giấy** → cờ đúng, để nguyên.
    Ống đi về phía **Nhựa** → sai: hệ huỷ lệnh ngay ở cảm biến đầu tiên và in
    `[ERROR] Sai thu tu: ...`. Đặt `MOTOR_DIR_INVERTED = 1` rồi thử lại.
 
-> Chọn `'3'` chứ không phải `'4'`: Giấy kề HOME nên dù cờ sai, ống cũng chỉ lệch
-> đúng 1 ngăn (sang Nhựa, xoắn −90°) và bị chặn ngay — không bao giờ chạm vùng
-> cấm. `'4'` (Kim loại, 2 bước) mà sai chiều thì cảm biến thứ hai đã nằm ngoài
-> cung. An toàn nhất vẫn là dò chiều khi **chưa bắc dây** qua ống.
+> Chọn `target` 3 (Giấy) chứ không phải 4 (Kim loại): Giấy kề HOME nên dù cờ sai,
+> ống cũng chỉ lệch đúng 1 ngăn (sang Nhựa, xoắn −90°) và bị chặn ngay — không bao
+> giờ chạm vùng cấm. Kim loại (2 bước) mà sai chiều thì cảm biến thứ hai đã nằm
+> ngoài cung. An toàn nhất vẫn là dò chiều khi **chưa bắc dây** qua ống.
 
-> ⚠️ **KHÔNG dùng lệnh `'7'`/`'8'` của `test_motor_simple` để dò chiều.**
-> `doRawDir` chạy **5 giây ở duty 255 và bỏ qua hoàn toàn IR** — thừa sức quay
-> ống vài vòng và **đứt dây**. Hai lệnh đó sinh ra để cầm VOM đo IN1/IN2 lúc
-> chẩn đoán driver chết, dùng khi ống chưa bắc dây.
+> ⚠️ **Không dùng nút JOG để dò chiều khi dây đã bắc.** Jog **bỏ qua hoàn toàn IR
+> và trần xoắn** — giữ nút lâu là cuốn đứt dây. Nút JOG chỉ để tháo xoắn.
 
 ### ESP32 → HC-SR04
 | ESP32 GPIO | HC-SR04 | Chức năng |
@@ -331,6 +327,37 @@ Nên **lắp theo chiều tay nào cũng chạy**. Chỉ có đúng một bit ph
 | GND | GND | Chung mass |
 
 > ⚠️ ECHO trả về 5V logic → cần **voltage divider** (10kΩ + 20kΩ) xuống 3.3V trước khi vào GPIO ESP32.
+
+### ESP32 → 3 nút điều khiển tay (DỪNG KHẨN / quay CW / quay CCW)
+| ESP32 GPIO | Nút | Chức năng |
+|------------|-----|-----------|
+| GPIO 27 | DỪNG | Giữ = hủy mọi lệnh quay đang chạy (quay, dò, chờ boot-home), chặn jog |
+| GPIO 13 | JOG CW | Giữ = quay CW (về phía Giấy → Kim loại), thả = dừng |
+| GPIO 23 | JOG CCW | Giữ = quay CCW (về phía Nhựa), thả = dừng |
+
+Mỗi nút nối **chân GPIO → GND**, nhấn = LOW; firmware bật `INPUT_PULLUP` nên **chưa
+lắp nút thì chân luôn HIGH = không bao giờ bị coi là đang bấm** — firmware chạy
+bình thường không cần nút. Muốn đổi chân: sửa `PIN_BTN_*` trong `config.h` (tránh
+GPIO 34-39 vì không có pull-up nội, và các chân strapping 0/2/12/15).
+
+- **DỪNG** dùng `motionSetAbortPoll()` của engine (gọi mỗi ~1-2ms, nút phải LOW ≥
+  `BTN_DEBOUNCE_MS`). Phanh, đọc lại IR chốt vị trí, hủy cả chuỗi thao tác. **Không
+  tính là lỗi** (không tăng bộ đếm FAULT). Pi nhận `ERROR` (`MOTOR_TIMEOUT` hoặc
+  `HOME_FAILED`) → hủy chu kỳ, không xả, không có `READY`. Chỉ dừng được **motor** —
+  servo gõ/cửa vẫn chạy hết lệnh. Muốn chạy lại: thả nút rồi ra lệnh `HOME`.
+- **JOG** quay TỰ DO: **không IR, không trần xoắn, không bị FAULT chặn** — lối thoát
+  khi dây đã cuốn. Tự dừng khi thả nút / bấm DỪNG / quá `MOTOR_JOG_MAX_MS` (20s).
+  Chỉ hoạt động khi Core 1 rảnh (không có lệnh nào đang chạy). Sau mỗi lần jog phải
+  **nhả hết nút** mới nhận thao tác mới (nút kẹt → máy đứng yên, không tự jog lại).
+  Thả nút xong **máy không tự quay thêm**; vị trí là "chưa biết", lệnh `ROTATE`/`HOME`
+  kế tiếp sẽ tự dò.
+- **Mở khóa FAULT bằng jog:** đang FAULT, jog ống về Thủy tinh rồi thả nút. Nếu IR
+  Thủy tinh là cái duy nhất bị che → `motionUnlockIfAtHome()` mở khóa (cùng tiêu chí
+  boot), ESP32 push `READY` để Pi gỡ chốt phía nó. Thả chưa tới Thủy tinh → vẫn khóa,
+  jog tiếp. ⚠️ Hệ chỉ tin IR Thủy tinh, không biết dây có xoắn thêm một vòng không —
+  **nhìn dây thẳng rồi hãy thả nút** ở Thủy tinh.
+- Jog lúc máy đang sẵn sàng (không FAULT): cổng `OBJECT_DETECTED` vẫn mở; vật rơi
+  đúng lúc đó sẽ khởi động chu kỳ khi ống ở vị trí chưa biết (`ROTATE` tự dò rồi chạy).
 
 ### ESP32 ↔ Raspberry Pi 4 (UART)
 | ESP32 | Raspberry Pi 4 | Chức năng |
@@ -423,8 +450,8 @@ GND ────────────────┴────────�
 >
 > **`MOTION_FAULT`** là một **CHỐT**, không phải lỗi nhất thời: engine đã khóa
 > và sẽ **từ chối mọi lệnh quay** cho tới khi có người tháo xoắn dây rồi mở khóa
-> (phím `'f'` trong `test_motor_ir`, hoặc reset nguồn sau khi đã quay tay ống về
-> Thủy tinh). Pi phải **dừng hẳn** chu kỳ, log lỗi, và **KHÔNG thử lại tự
+> (jog bằng nút CW/CCW rồi thả khi ống đứng trên Thủy tinh, hoặc reset nguồn sau khi
+> đã quay tay ống về Thủy tinh). Pi phải **dừng hẳn** chu kỳ, log lỗi, và **KHÔNG thử lại tự
 > động** — thử lại chính là thứ cuốn đứt dây.
 
 ---
@@ -510,7 +537,7 @@ GND ────────────────┴────────�
 
 | Core | Task | Nội dung |
 |------|------|---------|
-| Core 1 (Priority 2) | `taskRealtime` | Servo SG90/MG90S, Motor DRV8871, Interrupt TCRT5000 |
+| Core 1 (Priority 2) | `taskRealtime` | Servo SG90/MG90S, Motor DRV8871, Interrupt TCRT5000, nút DỪNG/JOG tay |
 | Core 0 (Priority 1) | `taskComms` | UART ↔ Pi 4, HC-SR04 polling |
 | Shared | `commandQueue` | FreeRTOS Queue truyền lệnh từ Core 0 → Core 1 |
 
@@ -524,7 +551,7 @@ WasteDetector/
 ├── WasteDetector.code-workspace
 │
 ├── WasteDetector_ESP32/                   ← PlatformIO — ESP32
-│   ├── platformio.ini                     (esp32dev, ArduinoJson, ESP32Servo)
+│   ├── platformio.ini                     (chỉ env esp32dev, ArduinoJson, ESP32Servo)
 │   ├── include/
 │   │   ├── config.h                       (pin mapping, hằng số hệ thống, mô hình cung)
 │   │   ├── motion.h                       (API engine quay ống)
@@ -532,22 +559,39 @@ WasteDetector/
 │   └── src/
 │       ├── main.cpp                       (setup: khởi tạo, tạo tasks; loop rỗng)
 │       ├── motion.cpp                     ★ engine quay: ISR/IR, chống xoắn, HOME, FAULT
-│       ├── task_realtime.cpp              (Core 1: servo SG90/MG90S — gọi motion.cpp)
-│       ├── task_comms.cpp                 (Core 0: UART JSON, HC-SR04)
-│       ├── test_motor_ir.cpp              (harness bàn phím cho motion.cpp)
-│       ├── test_motor_simple.cpp          (đo phần cứng thô: 'm'/'n'/'0'/'7'/'8')
-│       ├── test_full_cycle.cpp            (mô phỏng cả Pi lẫn ESP32, không cần Pi)
-│       ├── test_servo.cpp / test_hcsr04.cpp
+│       ├── task_realtime.cpp              (Core 1: servo SG90/MG90S, nút DỪNG/JOG — gọi motion.cpp)
+│       └── task_comms.cpp                 (Core 0: UART JSON, HC-SR04)
 │
-└── Raspberry PI/                          ← Python — Pi orchestrator
-    ├── main_controller.py                 (bộ não: điều phối toàn bộ flow)
-    ├── pi_config.py                       (hằng số toàn hệ thống)
-    ├── pi_audio_classifier.py             (thu âm mic M-306 (USB) → FFT → phân loại)
-    ├── pi_camera_classifier.py            (AI/OpenCV: phân loại LOẠI vật từ ảnh — KHÔNG dùng để detect; LED chụp)
-    ├── pi_classifier_fusion.py            (kết hợp audio + camera → quyết định cuối)
-    ├── pi_communication.py                (UART JSON với ESP32)
-    └── requirements.txt                   (Python deps)
+├── Raspberry PI/                          ← Python — Pi orchestrator
+│   ├── main_controller.py                 (bộ não: điều phối toàn bộ flow)
+│   ├── pi_config.py                       (hằng số toàn hệ thống)
+│   ├── pi_audio_classifier.py             (thu âm mic M-306 (USB) → FFT → phân loại)
+│   ├── calibrate_servo.py                 (hiệu chuẩn dải tần bằng servo SG90 gõ thật + thử phân loại; thay hiệu chuẩn gõ tay đã xóa)
+│   ├── wastedetector.service              (systemd unit: tự chạy main_controller.py khi boot — cài theo hướng dẫn đầu file)
+│   ├── pi_camera_classifier.py            (chụp dưới LED, ROI, gộp lớp → WASTE_*; mode 0-4: LED/classify/ROI/dataset/phơi sáng)
+│   ├── pi_yolo_classifier.py              (chạy YOLO26n-cls OpenVINO — tiền xử lý khớp Ultralytics)
+│   ├── models/yolo26n_cls_openvino/       (best.xml/.bin + metadata.yaml — model đang dùng)
+│   ├── pi_classifier_fusion.py            (kết hợp audio + camera → quyết định cuối)
+│   ├── pi_communication.py                (UART JSON với ESP32)
+│   └── requirements.txt                   (Python deps)
+│
+├── VisualModel/                           ← kết quả train (train chạy ở máy khác, script không có ở đây)
+│   ├── runsYOLO26n/.../weights/best.pt    (YOLO26n-cls — tên thư mục "material_yolo26s" là đặt nhầm)
+│   └── runs_Summary/.../model_comparison.csv  (so sánh n/s/m/l/x)
+│
+└── AImodel/deploy_on_Pi/                  ← BẢN THAM KHẢO, không dùng trong hệ thống
 ```
+
+> **Model camera = YOLO26n-cls**: top-1 97.55% (val), 97.26% chạy thật trên Pi —
+> cao nhất VÀ nhỏ nhất trong 5 cỡ (cỡ lớn hơn chính xác thấp hơn → dataset nhỏ,
+> overfit). 5 lớp `CARTON GLASS HDPE METAL PET` → 4 ngăn qua `CAMERA_CLASS_MAP`
+> (HDPE + PET cộng xác suất thành Nhựa). Con số 97% đo trên dataset MPEC, **không
+> phải ảnh trong ống PVC** — xem TODO.
+>
+> ⚠️ `AImodel/deploy_on_Pi/yolov26_classifier.py` kéo giãn ảnh thẳng về 224×224;
+> Ultralytics thì resize cạnh ngắn rồi cắt giữa. Với ảnh không vuông kết quả lệch
+> hẳn: chính `test.jpg` (4:3) bản cũ ra GLASS 95%, model thật là PET 99.4%.
+> `pi_yolo_classifier.py` đã sửa và khớp `best.pt` tới sai số float.
 
 ---
 
@@ -560,8 +604,26 @@ pio run --target upload
 pio device monitor --baud 115200
 ```
 
+> Firmware production là `esp32dev` (mặc định). Hai env test độc lập, chỉ cần ESP32:
+> - `servo_test` (`src/test_servo.cpp`) — `doKnock()`/cửa xả sao chép nguyên từ
+>   `task_realtime.cpp`, bấm phím trong serial monitor (`k` gõ 3 lần, `d` mở-đóng
+>   cửa, `h` trợ giúp). Sửa logic servo trong production thì sửa lại ở đây.
+> - `hcsr04_test` (`src/test_hcro04.cpp`).
+>
+> `esp32dev` loại trừ mọi `src/test_*.cpp` (`build_src_filter`) — file test có
+> `setup()`/`loop()` riêng, thiếu dòng đó là lỗi trùng định nghĩa.
+>
+> Các file test cũ (`test_motor_ir`,
+> `test_full_cycle`, `test_servo`, `test_hcsr04`, `test_motor_free`) đã xóa khỏi
+> nhánh làm việc nhưng còn trong lịch sử git (commit `6d9230f`): lấy lại bằng
+> `git show 6d9230f:WasteDetector_ESP32/src/<file>`; env tương ứng trong
+> `platformio.ini` cũng ở commit đó. (`test_motor_simple.cpp` từng được nhắc ở đây
+> nhưng không có trong repo.)
+
 ### Raspberry Pi — Setup lần đầu
 ```bash
+# Bắt buộc Raspberry Pi OS 64-bit — OpenVINO chỉ có wheel aarch64.
+# picamera2 dùng bản apt (sudo apt install python3-picamera2), KHÔNG pip.
 pip install -r "Raspberry PI/requirements.txt"
 
 # Cắm mic M-306 vào cổng USB — không cần chỉnh /boot/config.txt
@@ -579,7 +641,14 @@ pip install -r "Raspberry PI/requirements.txt"
 
 # LED (gpiozero + lgpio) có sẵn trên Raspberry Pi OS. Nếu chạy trong venv thì tạo
 # venv bằng --system-site-packages, không thì gpiozero thiếu pin factory → hệ chạy
-# KHÔNG đèn (chỉ log warning "[LED] Không mở được GPIO").
+# KHÔNG đèn (chỉ log warning "[LED] Không mở được GPIO"). picamera2 cũng vậy —
+# thiếu nó thì camera rơi về OpenCV VideoCapture (log warning "Không có picamera2").
+
+# Camera — làm theo thứ tự, trong ống thật, LED thật:
+#   python3 pi_camera_classifier.py 4   # đo phơi sáng → dán 3 giá trị vào pi_config
+#   python3 pi_camera_classifier.py 2   # vẽ ROI lòng ống → camera_roi.json
+#   python3 pi_camera_classifier.py 1   # chụp + phân loại thử, xem camera_last.jpg
+#   python3 pi_camera_classifier.py 3   # thu dataset trong ống (sau khi đã khóa phơi sáng)
 
 # Chạy hệ thống
 cd "Raspberry PI"
@@ -593,33 +662,50 @@ python3 main_controller.py
 
 ## Vấn đề đã biết / TODO
 
-### Chưa implement
-- `pi_camera_classifier.py` — chưa có code phân loại AI
-- `pi_classifier_fusion.py` — chưa có code tổng hợp
-- Phía Pi chưa xử lý event `READY` và mã lỗi `MOTION_FAULT` (xem phần giao thức)
-- `main_controller.py` chưa nối audio (`start_sequence`/`finish_sequence`),
-  camera, fusion — spec đầy đủ ở docstring đầu file. Nhánh "không nhận diện
-  được → return" hiện tại là SAI (vật nằm lại trong ống → máy kẹt), phải bỏ.
+### Chưa làm
+- **Model camera chưa thấy ảnh trong ống.** Thu dataset bằng Mode 3 (sau khi khóa
+  phơi sáng + vẽ ROI), fine-tune lại YOLO26n-cls với cùng 5 tên lớp, export
+  OpenVINO, thay `Raspberry PI/models/yolo26n_cls_openvino/`. Tên lớp mới phải có
+  trong `CAMERA_CLASS_MAP`, thiếu là camera tự tắt lúc khởi động.
+- **Trọng số fusion** đã đảo thành `CAMERA_WEIGHT` 0.6 / `AUDIO_WEIGHT` 0.4 (tin
+  model AI hơn FFT chưa calibrate) — vẫn cần đánh giá lại trên vật thật. Lưu ý:
+  `audio_conf` chỉ đo độ ĐỒNG THUẬN giữa các lần gõ — 3 lần gõ yếu cùng một loại
+  vẫn cho `audio_conf` = 1.0 (điểm 0.4); camera thắng khi conf ≥ 0.67. Khi chỉ còn
+  MỘT nguồn: camera vượt `MIN_CONFIDENCE` 0.35 khi conf ≥ 0.58, còn audio một mình
+  cần ≥ 0.875 — mic-only gần như luôn log "không chắc chắn" (vẫn xả).
+- Đã test trên máy dev (model thật, ESP32/picamera2 giả lập); **chưa chạy trên Pi
+  thật** với camera + LED + ESP32.
 
 ### Calibration cần thực tế
-- Ngưỡng TCRT5000 (`IR_THRESHOLD`) — cần đo với tấm phản quang thực tế.
-  Chạy lệnh `m` trong `test_motor_simple` (motor TẮT, xoay ống bằng tay): mỗi
-  cảm biến phải đọc `0` khi có tấm phản quang và `1` khi không. Lệnh `n` (motor
-  CHẠY) so số cạnh với `m` để biết nhiễu có đến từ motor hay không.
+- Ngưỡng TCRT5000 — chỉnh bằng **biến trở trên module LM393** (firmware không có
+  ngưỡng ADC, chỉ đọc chân số DO). Cầm VOM đo chân DO, xoay ống bằng tay (motor
+  TẮT): phải đọc `0` khi có tấm phản quang và `1` khi không, ngưỡng lệch hẳn khỏi
+  điểm đứng yên. Nhiễu từ motor: khi hệ in dòng chẩn đoán IR (lúc lỗi), số `canh bi
+  loai` tăng nhiều là có nhiễu.
 - Tốc độ motor (`MOTOR_SPEED`) và thời gian phanh — cần điều chỉnh theo tải.
   **Phải calibrate LẠI sau khi đổi sang DRV8871**: sụt áp giảm từ ~2V xuống
   ~0.2V nên cùng một duty sẽ cho tốc độ cao hơn rõ rệt so với thời L298N.
-- **Hiệu chuẩn thời gian quay** — lệnh `'c'` trong `test_motor_ir` (HOME → Kim
-  loại → Nhựa → HOME) đo `tFirst`/`tMid` mỗi chiều, lưu NVS. **Bắt buộc chạy 1 lần
-  khi cả 4 IR còn tốt**, và chạy lại sau khi đổi `MOTOR_SPEED`/tải. Chưa có số đo
-  thì chế độ canh giờ khi IR hỏng bị vô hiệu (hệ báo lỗi thay vì đoán).
+- **Thời gian quay (`tFirst`/`tMid`)** — **không còn lệnh hiệu chuẩn**; engine tự
+  học (EMA) mỗi lần quay thật, lưu NVS. Cần chạy đủ chu kỳ tới cả 4 ngăn (cả hai
+  chiều) **khi cả 4 IR còn tốt** trước khi trông cậy canh giờ. Chưa có số đo thì
+  chế độ canh giờ khi IR hỏng bị vô hiệu (hệ báo lỗi thay vì đoán). Mẫu lệch quá
+  gấp đôi số đã lưu bị loại — đổi `MOTOR_SPEED`/tải nhiều thì số cũ không tự cập
+  nhật: xóa NVS (`pio run -t erase`) rồi để hệ học lại.
 - `SEEK_BLIND_MS` — chỉ dùng khi CHƯA có số đo: trần cho một đoạn 90°. Phải
-  **lớn hơn** thời gian quay 90° nhưng **nhỏ hơn** 180°; `'c'` in ra khoảng gợi ý.
+  **lớn hơn** thời gian quay 90° nhưng **nhỏ hơn** 180°; đọc các dòng
+  `[IR] <ngăn> sau Nms` trong serial để chọn.
 - Góc lệch θ_lag của tấm phản quang — cần đo bằng cách chạy thử
 - Phơi sáng camera dưới LED 1W (`ExposureTime`/`AnalogueGain` cố định, tắt
-  AE/AWB) — đo 1 lần với vật thật trong ống. Phải xong TRƯỚC khi chụp dataset,
-  vì đổi phơi sáng sau đó là ảnh train không còn khớp ảnh vận hành.
-- Tần số FFT cho từng vật liệu — cần chạy `calibrate()` trên vật liệu thực
+  AE/AWB) — đo 1 lần với vật thật trong ống: `pi_camera_classifier.py 4`, dán vào
+  `CAMERA_EXPOSURE_US`/`CAMERA_ANALOGUE_GAIN`/`CAMERA_COLOUR_GAINS`. Phải xong
+  TRƯỚC khi chụp dataset, vì đổi phơi sáng sau đó là ảnh train không còn khớp ảnh
+  vận hành. Chưa khóa thì LED phải sáng 1s mỗi lần chụp (`CAMERA_AUTO_SETTLE_S`).
+- ROI lòng ống — `pi_camera_classifier.py 2`. Nên vẽ VUÔNG (model cắt giữa).
+- Tần số FFT cho từng vật liệu — chạy `python3 calibrate_servo.py` trên vật liệu thực,
+  servo SG90 gõ thật (ESP32 nối UART, servo cấp từ buck 5.2V, KHÔNG từ USB laptop). Đo nhiễu
+  nền trước bằng `python3 pi_audio_classifier.py` → chế độ 3. Gõ tay không còn dùng để hiệu chuẩn:
+  phổ khác với cú gõ của servo trong ống PVC. Script đã chạy thử với tiếng gõ giả lập;
+  **chưa chạy trên Pi/ESP32/mic thật**.
 
 ### Bảo vệ cơ cấu — `motion.cpp` (viết lại 2026-09-30)
 
@@ -635,8 +721,10 @@ chỉ để khôi phục sau khi bị ngắt giữa chừng.
 **Boot bắt buộc về HOME.** Đọc IR ngay: đứng trên Nhựa → CW về, trên Giấy/Kim
 loại → CCW về. Lưng chừng → dò **CW** tới IR gần nhất rồi về như trên. Ngoại lệ
 duy nhất của chiều dò: NVS nói ống ở phía Kim loại (bị ngắt khi đang đi **tới**
-Kim loại, hoặc lần cuối đứng ở Kim loại) → dò **CCW**, vì lố qua Kim loại là đã
-vào vùng cấm và dò CW tiếp sẽ ra Nhựa ở +270°.
+Kim loại, đang đi **từ** Kim loại về, hoặc lần cuối đứng ở Kim loại) → dò
+**CCW**, vì lố qua Kim loại là đã vào vùng cấm và dò CW tiếp sẽ ra Nhựa ở +270°.
+Gợi ý NVS mà cả hai đầu lệnh là Kim loại và Nhựa (hiện không còn lệnh nào đi thẳng
+như vậy) dính cả hai đầu mút → coi là không rõ phía: dò CW, gặp đầu mút nào trước tiên cũng FAULT.
 
 **NVS (Preferences, namespace `motion`)** nhớ: station cuối / lệnh đang chạy dở,
 mặt nạ IR chết, `tFirst`/`tMid`. Lý do: một IR không cho biết độ xoắn — Nhựa ở
@@ -660,16 +748,26 @@ encoder nên "kẹt" và "IR chết" trông giống nhau; phân biệt bằng b�
 Canh giờ luôn tính từ cạnh IR **sống** gần nhất, không bao giờ hai đoạn liên
 tiếp. Đích là đầu mút (Kim loại/Nhựa) → phanh ở 90% (thà thiếu hơn lố vào vùng cấm).
 
-**Dừng khẩn:** `SPACE` trong `test_motor_ir` — tác dụng ở mọi lúc motor chạy
-(quay, dò, hiệu chuẩn, jog, đếm ngược boot), hủy cả chuỗi thao tác.
+**Dừng khẩn:** nút DỪNG (GPIO 27, xem mục "3 nút điều khiển tay") — tác dụng ở mọi
+lúc motor chạy (quay, dò, đếm ngược boot-home), hủy cả chuỗi thao tác. Jog có
+cách dừng riêng (thả nút / bấm DỪNG / quá `MOTOR_JOG_MAX_MS`).
 
 Hai lỗi thường liên tiếp (`MOTION_MAX_CONSEC_FAIL`) cũng chốt FAULT: một lần có
 thể là kẹt rác nhất thời, hai lần thì phải có người nhìn vào.
 
 **FAULT là một chốt.** `motionRotateTo()` / `motionGoHome()` từ chối chạy cho tới
-khi gọi `motionClearFault()`. Jog tháo xoắn (`'['` / `']'`) **vẫn chạy được** —
-nó chính là lối thoát khi đã FAULT. Trình tự khôi phục: tháo xoắn bằng jog → bấm
-`'f'` để mở khóa (hệ tự dò lại vị trí) → bấm `'0'` về HOME.
+khi mở khóa. Jog tháo xoắn (nút CW/CCW) **vẫn chạy được** — nó chính là lối thoát
+khi đã FAULT. Trình tự khôi phục: tháo xoắn bằng jog, thả nút khi ống đứng trên
+Thủy tinh (dây thẳng) → `motionUnlockIfAtHome()` mở khóa, tự xác nhận vị trí và
+ESP32 push `READY`.
+
+Chốt được **lưu NVS** (key `fault`, tách khỏi `st`) nên **reset nguồn không gỡ
+được**. Boot thấy chốt cũ → chỉ tự mở khóa khi ống **đang đứng trên Thủy tinh**
+(IR Thủy tinh sống, duy nhất nó bị che) — tức người đã quay tay về HOME, dây
+thẳng. Đứng chỗ khác / lơ lửng → giữ khóa, **motor không chạy**, push
+`MOTION_FAULT`. ⚠️ IR Thủy tinh đã bị đánh dấu chết thì **không tin được** để mở
+khóa (cả boot lẫn jog đều không mở) — khi đó chỉ còn cách xóa NVS (`pio run -t
+erase`) sau khi tự kiểm tra ống đã ở Thủy tinh và dây thẳng.
 
 ---
 
@@ -681,7 +779,9 @@ nó chính là lối thoát khi đã FAULT. Trình tự khôi phục: tháo xo�
 - FreeRTOS — tích hợp sẵn trong Arduino-ESP32
 
 ### Python (Raspberry Pi)
-- `opencv-python` — camera và image processing
+- `opencv-python` — xử lý ảnh, công cụ ROI/dataset, fallback USB webcam
+- `picamera2` (apt) — Pi Camera
+- `openvino` (≥ 2026.3), `Pillow`, `PyYAML` — chạy YOLO26n-cls
 - `numpy`, `scipy` — FFT và signal processing
 - `sounddevice` — thu âm mic M-306 (USB)
 - `pyserial` — UART serial với ESP32
