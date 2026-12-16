@@ -71,6 +71,7 @@ class ESP32AudioClassifier:
         self.sustain_metal_boost = 1.2
         self.clip_penalty = 0.7           # nhân confidence khi tín hiệu bị clip
         self.min_band_width_hz = 200.0    # dải calibrate hẹp nhất cho phép
+        self.band_margin = 0.10           # nới dải calibrate 10% mỗi phía quanh phân vị 5%-95%
         self.manual_window_s = 1.0        # cửa sổ thu khi gõ TAY (test Mode 1) — người không bấm kịp AUDIO_WINDOW_S
         self.knock_min_gap_ratio = 0.5    # 2 va đập cách nhau ≥ 0.5 × KNOCK_INTERVAL_S
         self.knock_rel_height = 0.3       # đỉnh < 30% đỉnh mạnh nhất chuỗi → không phải va đập
@@ -399,10 +400,18 @@ class ESP32AudioClassifier:
             segments.append(audio_data[start:end])
         return segments
 
-    def _make_band(self, center, std):
-        """Dải center ± 2σ, rộng tối thiểu min_band_width_hz, nằm trong dải lọc."""
+    def _make_band(self, freqs):
+        """Dải phủ phần lớn mẫu: phân vị 5%-95% nới thêm band_margin mỗi phía.
+
+        Không dùng trung bình ± 2σ: cùng một vật lật tư thế cho đỉnh phổ khác hẳn
+        (kim loại: 680 / 1060 / 1280 / 2770 Hz), phân bố nhiều đỉnh nên σ rất lớn
+        và cận dưới tụt về đáy dải lọc, đè lên dải của vật liệu khác.
+        Rộng tối thiểu min_band_width_hz, nằm trong dải lọc.
+        """
         width = self.min_band_width_hz
-        lo, hi = center - 2 * std, center + 2 * std
+        p_lo, p_hi = np.percentile(np.asarray(freqs, dtype=np.float64), [5, 95])
+        lo, hi = p_lo * (1 - self.band_margin), p_hi * (1 + self.band_margin)
+        center = (lo + hi) / 2
         if hi - lo < width:
             lo, hi = center - width / 2, center + width / 2
         lo = max(lo, float(self.filter_low))
@@ -430,7 +439,7 @@ class ESP32AudioClassifier:
         freqs = np.array([s['dominant_freq'] for s in samples])
         avg_freq = float(np.mean(freqs))
         std_freq = float(np.std(freqs))
-        freq_range = self._make_band(avg_freq, std_freq)
+        freq_range = self._make_band(freqs)
         avg_sustain = float(np.mean([s['sustain_time'] for s in samples]))
 
         self.calibration_data[str(waste_type)] = {
@@ -445,6 +454,28 @@ class ESP32AudioClassifier:
         self.save_calibration()
         return {'avg_freq': avg_freq, 'std_freq': std_freq,
                 'freq_range': freq_range, 'avg_sustain': avg_sustain}
+
+    def rebuild_bands(self):
+        """Tính lại freq_ranges của mọi vật liệu từ mẫu đã lưu (không thu lại) + lưu file.
+
+        Dùng khi đổi cách tính dải (_make_band). Trả {waste_type: (lo, hi)} đã đổi.
+        """
+        changed = {}
+        for key, entry in self.calibration_data.items():
+            try:
+                waste_type = int(key)
+                freqs = [float(s['dominant_freq']) for s in entry['samples']]
+            except (ValueError, TypeError, KeyError):
+                continue
+            if waste_type not in _AUDIO_TYPES or not freqs:
+                continue
+            band = self._make_band(freqs)
+            entry['freq_range'] = list(band)
+            self.freq_ranges[waste_type] = band
+            changed[waste_type] = band
+        if changed:
+            self.save_calibration()
+        return changed
 
     def measure_noise_floor(self, duration_s=5.0):
         """Thu duration_s giây nhiễu nền (KHÔNG gõ) → {"rms", "peak", "threshold"}.

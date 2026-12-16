@@ -95,6 +95,22 @@
 #define MOTOR_BRAKE_MS          80      // thời gian GIỮ phanh chủ động
                                         // DRV8871: phanh = CẢ HAI chân ở duty max.
                                         // Cả hai ở 0 là THẢ TRÔI, không phải phanh.
+#define MOTOR_ARRIVE_DELAY_LONG_MS 750// Như MOTOR_ARRIVE_DELAY_MS nhưng cho Kim loại,
+                                        // Thủy tinh, Nhựa (cột arriveMs của STATION[]
+                                        // trong motion.cpp). Riêng Giấy dùng
+                                        // MOTOR_ARRIVE_DELAY_MS bên dưới.
+                                        // CẢNH BÁO: Kim loại/Nhựa là hai đầu mút kề
+                                        // vùng cấm và trần xoắn dây — chạy thêm ngần
+                                        // này ms ở đó là xoắn thêm một góc đáng kể.
+#define MOTOR_ARRIVE_DELAY_MS   500     // Delay của ngăn GIẤY. TỚI ĐÍCH: sau cạnh IR của ngăn đích, motor chạy
+                                        // thêm TỐI ĐA ngần này ms rồi mới phanh — nhưng
+                                        // chỉ khi chân IR của chính ngăn đó VẪN báo có
+                                        // vật; vừa ra khỏi tấm phản quang là phanh ngay.
+                                        // 0 = phanh ngay trên cạnh (hành vi cũ). Chỉ áp
+                                        // cho lần dừng tại đích của lệnh quay, KHÔNG áp
+                                        // cho dò vị trí, lùi kiểm chứng, canh giờ.
+                                        // Đổi giá trị này là đổi điểm dừng: tấm phản
+                                        // quang phải đủ rộng, và θ_lag phải đo lại.
 #define MOTOR_DEADTIME_MS       150     // chờ rotor đứng hẳn TRƯỚC khi đảo chiều.
                                         // Đảo chiều lúc đang quay: back-EMF cộng vào
                                         // nguồn 12V => dòng đỉnh vài A, sụt rail chung,
@@ -189,6 +205,13 @@
                                         // các chặng). Phải LỚN HƠN thời gian quay 90°
                                         // nhưng NHỎ HƠN thời gian quay 180°. Khi đã có
                                         // số đo, engine tự dùng t90 × MOTION_MISS_PCT.
+#define MOTOR_START_LATENCY_MS  3000    // độ trễ TỐI ĐA từ lúc ra lệnh motor tới lúc ống
+                                        // thật sự nhúc nhích (ì, tải nặng, dây căng).
+                                        // CỘNG THÊM vào mọi trần canh cạnh IR (đo từ
+                                        // lúc bật motor). Ống đứng yên trong lúc trễ
+                                        // nên không đi thêm góc nào — trần này KHÔNG
+                                        // làm tăng nguy cơ lố vào vùng cấm. Không cộng
+                                        // vào các trần đã chạy sẵn (kéo dài sau lỡ cạnh).
 #define BOOT_HOME_GRACE_MS      1500    // độ trễ TRƯỚC KHI tự quay về HOME lúc khởi
                                         // động. Đây là lần motor tự chạy DUY NHẤT mà
                                         // không do người bấm lệnh — cho người dùng kịp

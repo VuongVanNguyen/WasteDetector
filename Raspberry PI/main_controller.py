@@ -49,7 +49,7 @@ FLOW 1 CHU KỲ (_process_waste) — đồng bộ với CLAUDE.md
   8. ESP32 TỰ quay về HOME rồi push READY — Pi KHÔNG ra lệnh HOME.
      Chờ READY (READY_TIMEOUT_S) trước khi coi chu kỳ là xong.
      DISCHARGE_DONE KHÔNG phải "xong chu kỳ".
-  Timeout ROTATE/READY là 30s, không phải 10-15s: ESP32 LUÔN trả lời (DONE
+  Timeout ROTATE/READY là 45s, không phải 10-15s: ESP32 LUÔN trả lời (DONE
   hoặc ERROR), timeout chỉ bắt mất UART — xem chú thích trong pi_config.
 
 

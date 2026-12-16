@@ -39,7 +39,11 @@ CÁCH DÙNG
                                   tính độ chính xác nếu bạn khai báo vật liệu đang đặt.
   4. Xem dải tần hiện tại       — kèm cảnh báo dải chồng lấn.
 
-Dải tần mỗi vật liệu = tần số chủ đạo trung bình ± 2σ (xem ESP32AudioClassifier._make_band).
+  5. Tính lại dải từ mẫu đã lưu  — sau khi đổi cách tính dải, khỏi gõ lại.
+
+Dải tần mỗi vật liệu = phân vị 5%-95% của tần số chủ đạo các mẫu, nới 10% mỗi phía
+(xem ESP32AudioClassifier._make_band). Không dùng trung bình ± 2σ vì một vật lật tư thế
+cho nhiều đỉnh phổ khác nhau.
 Sau khi calibrate xong cả 4, script in cảnh báo nếu hai dải chồng lấn nhiều — khi đó phân
 loại bằng năng lượng dải sẽ nhập nhằng; thu thêm mẫu, đổi vị trí mic hoặc cho camera
 gánh phần đó (CAMERA_WEIGHT cao hơn trong pi_config).
@@ -172,9 +176,9 @@ def calibrate_material(rig: KnockRig, audio: ESP32AudioClassifier, waste_type: i
     print(f"\n>> {name}: {len(samples)} mẫu, tần số {r['avg_freq']:.1f} ± {r['std_freq']:.1f} Hz")
     print(f">> Dải áp dụng:        {lo:.0f} – {hi:.0f} Hz")
     print(f">> Sustain trung bình: {r['avg_sustain']:.3f}s")
-    if r["std_freq"] > 0.25 * r["avg_freq"]:
-        print("⚠ Độ lệch chuẩn lớn (> 25% tần số TB) — các cú gõ không nhất quán. Kiểm tra vị trí vật, "
-              "độ chắc của servo/mic, hoặc thu lại.")
+    print("   (Tần số TB ± σ chỉ để tham khảo — dải lấy từ phân vị 5%-95% của các mẫu. "
+          "σ lớn là bình thường khi vật cho nhiều đỉnh theo tư thế; điều cần xem là dải có "
+          "chồng lấn vật liệu khác không — chạy mục 4.)")
     return True
 
 
@@ -244,6 +248,7 @@ def _print_menu():
     print("2. Hiệu chuẩn CẢ 4 vật liệu (lần lượt)")
     print("3. Thử phân loại (servo gõ)")
     print("4. Xem dải tần hiện tại")
+    print("5. Tính lại dải từ mẫu đã lưu (không cần gõ lại)")
     print("q. Thoát")
 
 
@@ -290,6 +295,11 @@ def main() -> int:
             elif choice == "3":
                 test_classification(rig, audio, fusion)
             elif choice == "4":
+                report_ranges(audio)
+            elif choice == "5":
+                changed = audio.rebuild_bands()
+                print(f"Đã tính lại {len(changed)} vật liệu từ mẫu đã lưu." if changed
+                      else "Chưa có mẫu đã lưu nào để tính lại.")
                 report_ranges(audio)
     except KeyboardInterrupt:
         print("\nDừng.")

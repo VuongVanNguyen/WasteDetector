@@ -43,12 +43,13 @@ MIN_CONFIDENCE       = 0.35    # dưới ngưỡng: VẪN xả vào ngăn khả 
 
 # Pi chờ phản hồi ESP32. ESP32 LUÔN trả lời (ROTATE_DONE/READY hoặc ERROR) — các
 # timeout này chỉ bắt trường hợp mất UART, nên phải DÀI HƠN ca xấu nhất của motor:
-# ROTATE có thể phải về HOME trước rồi mới đi tiếp (tới 4 đoạn 90° × MOTOR_TIMEOUT_MS
-# 5s trong config.h, chưa kể lùi dò IR hỏng). Timeout ngắn hơn thì Pi bỏ chu kỳ trong
-# khi ống vẫn đang quay → vật nằm lại ở ngăn đích, ESP32 không bao giờ push READY.
-ROTATE_TIMEOUT_S     = 30.0
+# ROTATE có thể phải về HOME trước rồi mới đi tiếp (tới 4 đoạn 90° × (SEEK_BLIND_MS
+# 4s + MOTOR_START_LATENCY_MS 3s) trong config.h = 28s, chưa kể lùi dò IR hỏng).
+# Timeout ngắn hơn thì Pi bỏ chu kỳ trong khi ống vẫn đang quay → vật nằm lại ở
+# ngăn đích, ESP32 không bao giờ push READY.
+ROTATE_TIMEOUT_S     = 45.0
 DISCHARGE_TIMEOUT_S  = 5.0     # cửa: DOOR_HOLD_MS + DOOR_SETTLE_MS = 2s
-READY_TIMEOUT_S      = 30.0    # về HOME sau xả — cùng lý do với ROTATE_TIMEOUT_S
+READY_TIMEOUT_S      = 45.0    # về HOME sau xả — cùng lý do với ROTATE_TIMEOUT_S
 
 # ============================================================
 # Fusion (pi_classifier_fusion.py)

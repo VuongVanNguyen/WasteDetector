@@ -16,13 +16,14 @@ static const bool IR_ACTIVE_LOW = true;
 #define IDX_PLASTIC  3
 
 // Thứ tự VẬT LÝ quanh ống — nguồn sự thật duy nhất. Đổi thứ tự lắp: sửa bảng này.
-// pos = mã loại rác, twistDeg = độ xoắn dây có dấu (gốc tại HOME), pin = chân IR.
-struct Station { int pos; int twistDeg; int pin; };
+// pos = mã loại rác, twistDeg = độ xoắn dây có dấu (gốc tại HOME), pin = chân IR,
+// arriveMs = trễ tối đa sau cạnh IR trước khi phanh tại ngăn này (xem arriveBrake).
+struct Station { int pos; int twistDeg; int pin; int arriveMs; };
 static constexpr Station STATION[STATION_COUNT] = {
-    { WASTE_METAL,   +180, PIN_IR_METAL   },
-    { WASTE_PAPER,    +90, PIN_IR_PAPER   },
-    { WASTE_GLASS,      0, PIN_IR_GLASS   },
-    { WASTE_PLASTIC,  -90, PIN_IR_PLASTIC },
+    { WASTE_METAL,   +180, PIN_IR_METAL,   MOTOR_ARRIVE_DELAY_LONG_MS },
+    { WASTE_PAPER,    +90, PIN_IR_PAPER,   MOTOR_ARRIVE_DELAY_MS      },
+    { WASTE_GLASS,      0, PIN_IR_GLASS,   MOTOR_ARRIVE_DELAY_LONG_MS },
+    { WASTE_PLASTIC,  -90, PIN_IR_PLASTIC, MOTOR_ARRIVE_DELAY_LONG_MS },
 };
 
 // ISR đọc mức chân qua GPIO_IN1_REG — chỉ đúng cho GPIO >= 32.
@@ -407,6 +408,26 @@ static void abortStop() {
     Serial.printf("[DUNG KHAN] Da phanh. Vi tri: %s\n", stName(curIdx));
 }
 
+// Tới đích: chạy thêm tối đa MOTOR_ARRIVE_DELAY_MS rồi phanh — chỉ khi IR của
+// chính đích `to` vẫn báo CÓ VẬT. Ra khỏi tấm phản quang (hoặc IR rung) là phanh
+// ngay: thà dừng sớm như cũ còn hơn chạy tiếp mà không còn bằng chứng ống ở đó.
+// false = bị dừng khẩn giữa chừng (đã phanh + đồng bộ lại), caller trả MV_FAIL.
+static bool arriveBrake(int to) {
+    const uint32_t maxMs = (uint32_t)STATION[to].arriveMs;
+    const uint32_t t0 = millis();
+    uint32_t extra = 0;
+    while ((extra = millis() - t0) < maxMs) {
+        if (aborted()) { abortStop(); return false; }
+        if (!coveredNow(to)) break;
+        vTaskDelay(1);
+    }
+    if (maxMs > 0)
+        Serial.printf("  [DEN] %s: chay them %ums/%ums truoc khi phanh%s\n", stName(to), (unsigned)extra,
+                      (unsigned)maxMs, extra < maxMs ? " (IR het bao co vat — phanh som)" : "");
+    motorBrake();
+    return true;
+}
+
 // Có phải cặp "đi về đầu mút này mà lại thấy đầu mút kia" — tức đã vòng qua
 // vùng cấm Kim loại↔Nhựa?
 static bool wrapPair(int want, int got) {
@@ -504,7 +525,7 @@ static MoveResult recoverMissedTarget(int cur, int k, int dir) {
     }
     const int      rev = dirOpp(dir);
     const uint16_t ref = nv.tFirst[dirSlot(rev)] ? nv.tFirst[dirSlot(rev)] : nv.tFirst[ds];
-    const uint32_t limitMs = ref ? 2u * ref : (uint32_t)SEEK_BLIND_MS;
+    const uint32_t limitMs = (ref ? 2u * ref : (uint32_t)SEEK_BLIND_MS) + MOTOR_START_LATENCY_MS;
 
     Serial.printf("[KIEM CHUNG] Lo canh %s. Lui %s ve %s de phan biet KET hay IR CHET (toi da %ums)...\n",
                   stName(k), dirName(rev), stName(cur), (unsigned)limitMs);
@@ -603,7 +624,7 @@ static MoveResult runMove(int from, int to) {
                 if (e == W_ABORT)   { abortStop(); return MV_FAIL; }
                 if (e == W_TIMEOUT) break;
                 if (e == nxt) {                      // IR "chết" lại lên cạnh đúng chỗ
-                    motorBrake();
+                    if (!arriveBrake(nxt)) return MV_FAIL;
                     reviveSensor(nxt);
                     return finishAt(to, dir, false) ? MV_OK : MV_FAIL;
                 }
@@ -617,7 +638,8 @@ static MoveResult runMove(int from, int to) {
 
         // ---- Chờ cạnh của station SỐNG kế tiếp.
         uint32_t expMs   = (tA && (nSeg == 1 || tB)) ? (uint32_t)tA + (nSeg == 2 ? tB : 0) : 0;
-        uint32_t limitMs = expMs ? expMs * MOTION_MISS_PCT / 100u : (uint32_t)SEEK_BLIND_MS * nSeg;
+        uint32_t limitMs = (expMs ? expMs * MOTION_MISS_PCT / 100u : (uint32_t)SEEK_BLIND_MS * nSeg)
+                         + MOTOR_START_LATENCY_MS;
         int      skipCand = IDX_NONE;   // station nghi chết, đang cho chạy tiếp để kiểm chứng
 
         for (;;) {
@@ -658,7 +680,7 @@ static MoveResult runMove(int from, int to) {
                     if (refIsStart) learn(nv.tFirst[ds], ms, "tFirst");
                     else            learn(nv.tMid[ds],   ms, "tMid");
                 }
-                if (nxt == to) motorBrake();          // phanh TRƯỚC, kiểm tra sau
+                if (nxt == to && !arriveBrake(nxt)) return MV_FAIL;   // phanh TRƯỚC, kiểm tra sau
                 // (4c) Cảm biến xuất phát vẫn báo CÓ VẬT khi đã tới station kế → kẹt mức thấp.
                 if (refIsStart && startCovered && coveredNow(from)) {
                     if (!markDead(from, "van bao CO VAT khi ong da quay sang ngan ke (ket muc thap)")) {
@@ -675,7 +697,10 @@ static MoveResult runMove(int from, int to) {
                 Serial.printf("  [IR] %s toi TRE (%ums) — ong chay cham, khong phai IR chet.\n",
                               stName(e), (unsigned)((tE - refUs) / 1000u));
                 cur = e; refUs = tE; refIsStart = false; refReal = true;
-                if (cur == to) { motorBrake(); return finishAt(to, dir, false) ? MV_OK : MV_FAIL; }
+                if (cur == to) {
+                    if (!arriveBrake(cur)) return MV_FAIL;
+                    return finishAt(to, dir, false) ? MV_OK : MV_FAIL;
+                }
                 break;
             }
             if (isDead(e)) {
@@ -714,7 +739,8 @@ static const char* landingSuspicious(int idx, int dir) {
 static bool seekMove(int dir, bool useHint) {
     const int      ds = dirSlot(dir);
     const uint16_t tA = nv.tFirst[ds];
-    uint32_t limitMs  = tA ? (uint32_t)tA * MOTION_MISS_PCT / 100u : (uint32_t)SEEK_BLIND_MS;
+    uint32_t limitMs  = (tA ? (uint32_t)tA * MOTION_MISS_PCT / 100u : (uint32_t)SEEK_BLIND_MS)
+                      + MOTOR_START_LATENCY_MS;
     if (nv.deadMask && tA) limitMs += nv.tMid[ds] ? nv.tMid[ds] : tA;   // có thể phải vượt 1 IR chết
 
     Serial.printf("[SEEK] Khong IR nao bi che — do theo %s, toi da %ums.\n", dirName(dir), (unsigned)limitMs);
