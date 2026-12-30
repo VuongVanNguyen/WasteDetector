@@ -7,7 +7,7 @@
 // Command structure: Core 0 (taskComms) → Core 1 (taskRealtime)
 // ============================================================
 typedef struct {
-    char cmd[16];   // "KNOCK", "ROTATE", "DISCHARGE", "HOME"
+    char cmd[16];   // "KNOCK", "ROTATE", "DISCHARGE", "HOME", "UNLOCK"
     int  param;     // KNOCK: count | ROTATE: waste target | DISCHARGE/HOME: unused
 } Command_t;
 
@@ -28,7 +28,7 @@ typedef struct {
                     // READY = ong da ve diem dau HOME (ngan Thuy tinh) sau khi xa.
                     // Pi KHONG duoc nhan vat moi truoc khi thay event nay.
     int  param;     // KNOCK_DONE: seq | ROTATE_DONE/READY: position
-                    // ERROR: một giá trị ErrCode | others: 0
+                    // ERROR: một giá trị ErrCode | IR_STATUS: motionIrStatus() | others: 0
                     //
                     // MOTION_FAULT la CHOT: engine da khoa va se TU CHOI moi
                     // lenh quay cho toi khi co nguoi thao xoan day roi mo khoa
@@ -38,6 +38,15 @@ typedef struct {
 
 extern QueueHandle_t commandQueue;
 extern QueueHandle_t responseQueue;
+
+// ============================================================
+// Điều khiển tay từ Pi (dieu_khien_motor.py) — Core 0 gọi, Core 1 đọc
+// ============================================================
+// KHÔNG đi qua commandQueue: lệnh JOG nằm chờ trong hàng đợi lúc Core 1 bận sẽ
+// làm ống tự quay SAU khi người đã thả phím. Ở đây yêu cầu cũ tự hết hạn.
+#define JOG_NONE (-1)
+void remoteJogRequest(int dir);   // MOTOR_DIR_CW / MOTOR_DIR_CCW / JOG_NONE = dừng
+void remoteStopRequest();         // như bấm nút DỪNG: hủy lệnh quay + jog
 
 // ============================================================
 // Task entry points

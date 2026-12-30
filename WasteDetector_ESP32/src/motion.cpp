@@ -181,6 +181,7 @@ static bool curEstimated = false;     // vị trí do canh giờ, không do cả
 
 static bool        faultLatched = false;
 static const char* faultWhy     = NULL;
+static const char* volatile lastFaultWhy = NULL;   // giữ lại cả sau khi mở khóa — để báo cho Pi
 static int         consecFail   = 0;
 static char        faultBuf[96];          // lý do FAULT nạp lại từ NVS lúc boot
 
@@ -267,11 +268,12 @@ static bool coveredNow(int i) { return irRaw(i) && irRaw(i) && irRaw(i); }
 
 // Mặt nạ các cảm biến SỐNG đang bị che, gộp (OR) qua IR_STABLE_SAMPLES mẫu.
 // Gộp OR vì ống đậu ngay rìa tấm phản quang thì DO rung — rung vẫn là "đang ở đó".
-static uint8_t irMask() {
+// withDead = true: tính cả cảm biến đã bị đánh dấu chết.
+static uint8_t irMask(bool withDead = false) {
     uint8_t m = 0;
     for (int n = 0; n < IR_STABLE_SAMPLES; n++) {
         for (int i = 0; i < STATION_COUNT; i++)
-            if (!isDead(i) && irRaw(i)) m |= (1u << i);
+            if ((withDead || !isDead(i)) && irRaw(i)) m |= (1u << i);
         vTaskDelay(pdMS_TO_TICKS(IR_STABLE_INTERVAL_MS));
     }
     return m;
@@ -305,6 +307,7 @@ static void latchFault(const char* why) {
     if (!faultLatched && nvOk) prefs.putString("fault", why);
     faultLatched = true;
     faultWhy     = why;
+    lastFaultWhy = why;
     Serial.println("");
     Serial.println("############################################################");
     Serial.printf ("# [FAULT] HE THONG DA KHOA: %s\n", why);
@@ -930,10 +933,42 @@ bool motionHomeOnBoot() {
 // Mở khóa CHỈ KHI ống đứng đúng trên Thủy tinh (người đã jog / quay tay về HOME,
 // dây thẳng) — cùng tiêu chí với boot. Bỏ gợi ý vị trí cũ trong NVS rồi dò lại.
 // Không quay motor khi IR Thủy tinh còn che. Không FAULT → true.
+static bool unlockAtHome();
+
 bool motionUnlockIfAtHome() {
     if (!faultLatched) return true;
     if (irMask() != (1u << STATION_HOME_IDX)) return false;
+    return unlockAtHome();
+}
 
+// Lệnh UNLOCK từ Pi: người vận hành đã xác nhận dây thẳng + ống ở Thủy tinh. Khác
+// bản trên ở chỗ chấp nhận cả IR Thủy tinh từng bị đánh dấu chết, miễn là nó đang
+// thấy ống — khi đó gỡ luôn dấu chết (kẹt mức thấp thật thì lần quay sau tự đánh lại).
+bool motionOperatorUnlock() {
+    const uint8_t home = 1u << STATION_HOME_IDX;
+    const uint8_t raw  = irMask(true);
+    if (!(raw & home) || (raw & ~home & ~nv.deadMask)) {
+        printIrDump();
+        Serial.println("[UNLOCK] TU CHOI — can IR Thuy tinh thay ong va khong IR song nao khac bao.");
+        return false;
+    }
+    nv.deadMask &= ~home;
+    return unlockAtHome();
+}
+
+const char* motionLastFaultReason() { return lastFaultWhy; }
+
+int motionIrStatus() {
+    const uint8_t raw = irMask(true);
+    int s = faultLatched ? 1 : 0;
+    for (int i = 0; i < STATION_COUNT; i++) {
+        if (raw & (1u << i)) s |= 1 << STATION[i].pos;
+        if (isDead(i))       s |= 1 << (STATION[i].pos + 8);
+    }
+    return s;
+}
+
+static bool unlockAtHome() {
     Op op;
     Serial.println("[FAULT] Mo khoa — bo goi y vi tri cu trong NVS, xac dinh lai tu dau...");
     faultLatched = false;
@@ -1022,6 +1057,7 @@ void motionBegin() {
         prefs.getString("fault", faultBuf, sizeof faultBuf);
         faultLatched = true;
         faultWhy     = faultBuf[0] ? faultBuf : "(khong ro ly do)";
+        lastFaultWhy = faultWhy;
         Serial.printf("[NVS] Chot FAULT tu lan chay truoc: %s\n", faultWhy);
     }
     curIdx       = IDX_NONE;

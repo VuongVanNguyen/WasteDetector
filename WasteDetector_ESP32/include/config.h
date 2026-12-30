@@ -120,6 +120,11 @@
 #define MOTOR_JOG_MAX_MS        20000   // trần an toàn cho MỘT lần giữ nút quay tay (jog
                                         // không có IR, không có trần xoắn). Hết trần là tự
                                         // dừng — phòng nút kẹt / chập xuống GND.
+#define JOG_REMOTE_TIMEOUT_MS   500     // jog từ Pi: quá ngần này ms không có lệnh JOG mới
+                                        // → tự phanh (rớt mạng / treo Pi / đứt UART).
+                                        // Pi gửi lặp mỗi 100ms, Core 0 đọc mỗi ~100-130ms.
+#define STOP_REMOTE_HOLD_MS     300     // lệnh STOP từ Pi có hiệu lực ngần này ms, đủ để
+                                        // abort poll (~2ms) thấy; không chặn lệnh sau đó
 #define MOTOR_SETTLE_MS         120    // chờ ổn định rồi mới đọc lại cảm biến
 #define MOTOR_LEDC_CH_IN1      4       // LEDC channel cho PIN_MOTOR_IN1
 #define MOTOR_LEDC_CH_IN2       5       // LEDC channel cho PIN_MOTOR_IN2

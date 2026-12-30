@@ -34,6 +34,14 @@ bool        motionFaulted();
 // nhất bị che) — tiêu chí giống lúc boot. Bỏ gợi ý vị trí cũ trong NVS rồi dò lại.
 // Không quay motor. Không FAULT → true; không mở được → false.
 bool        motionUnlockIfAtHome();
+// Như trên nhưng cho lệnh UNLOCK của Pi: nhận cả IR Thủy tinh đã bị đánh dấu chết
+// (gỡ dấu) nếu nó đang thấy ống. Thành công → vị trí = HOME. Không quay motor.
+bool        motionOperatorUnlock();
+// Trạng thái đóng gói để báo Pi: bit 0 = đang FAULT, bit <mã rác 1-4> = IR ngăn đó
+// đang báo có vật, bit <mã rác + 8> = IR ngăn đó bị đánh dấu chết.
+int         motionIrStatus();
+// Lý do FAULT gần nhất (còn giữ sau khi mở khóa), NULL nếu chưa từng. Core 0 đọc được.
+const char* motionLastFaultReason();
 
 // Dừng khẩn: hàm được gọi mỗi ~2ms trong MỌI lúc motor chạy (quay, dò, chờ
 // boot). Trả về true → phanh ngay, hủy cả chuỗi thao tác đang chạy.

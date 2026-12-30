@@ -77,6 +77,14 @@ static void doGoHome() {
     reportHome(motionGoHome());
 }
 
+// Mở khóa FAULT theo lệnh người vận hành. Báo IR_STATUS TRƯỚC (lý do khóa + cảm biến
+// nào đang báo) để Pi biết vì sao bị từ chối. Mở được thì ống đang ở HOME sẵn nên
+// motionGoHome() không quay, chỉ xác nhận rồi báo READY.
+static void doUnlock() {
+    pushResponse("IR_STATUS", motionIrStatus());
+    reportHome(motionOperatorUnlock() && motionGoHome());
+}
+
 // ---------------------------------------------------------------------------
 // Nút điều khiển tay: DỪNG KHẨN / quay CW / quay CCW (xem config.h).
 // Nút chưa lắp = chân INPUT_PULLUP luôn HIGH = không bao giờ kích hoạt.
@@ -94,8 +102,40 @@ static bool btnHeld(Button& b) {
     return now - b.lowSince >= BTN_DEBOUNCE_MS;
 }
 
+// ---------------------------------------------------------------------------
+// Điều khiển tay từ Pi (lệnh JOG/STOP). Core 0 ghi, Core 1 đọc.
+// ---------------------------------------------------------------------------
+static volatile int      remoteJogDir = JOG_NONE;
+static volatile uint32_t remoteJogMs  = 0;
+static volatile bool     remoteStop   = false;
+static volatile uint32_t remoteStopMs = 0;
+
+void remoteJogRequest(int dir) { remoteJogMs = millis(); remoteJogDir = dir; }
+
+void remoteStopRequest() {
+    remoteJogDir = JOG_NONE;
+    remoteStopMs = millis();
+    remoteStop   = true;
+}
+
+// Chiều Pi đang giữ, JOG_NONE nếu đã thả hoặc quá lâu không có lệnh lặp lại.
+static int remoteJogHeld() {
+    const uint32_t ms = remoteJogMs;    // đọc TRƯỚC millis(): Core 0 ghi xen giữa thì hiệu
+                                        // thành số âm = số khổng lồ → hết hạn oan
+    if (remoteJogDir != JOG_NONE && millis() - ms >= JOG_REMOTE_TIMEOUT_MS && ms == remoteJogMs)
+        remoteJogDir = JOG_NONE;
+    return remoteJogDir;
+}
+
+static bool remoteStopActive() {
+    if (!remoteStop) return false;
+    const uint32_t ms = remoteStopMs;   // đọc trước millis() — như trên
+    if (millis() - ms >= STOP_REMOTE_HOLD_MS && ms == remoteStopMs) remoteStop = false;
+    return remoteStop;
+}
+
 // Đăng ký cho motion.cpp: được gọi mỗi ~1-2ms trong MỌI lúc motor đang quay/dò.
-static bool stopPressed() { return btnHeld(btnStop); }
+static bool stopPressed() { return btnHeld(btnStop) || remoteStopActive(); }
 
 // Giữ nút = quay, thả = dừng. KHÔNG dùng IR, KHÔNG có trần xoắn — chỉ để tháo
 // xoắn dây khi FAULT hoặc nắn ống bằng tay. Tự dừng khi: thả nút, bấm DỪNG, hoặc
@@ -120,11 +160,38 @@ static void doJog(int dir, Button& btn) {
     if (motionFaulted() && motionUnlockIfAtHome()) reportHome(motionGoHome());
 }
 
+// Jog theo lệnh Pi — cùng luật với doJog (không IR, không trần xoắn), khác 2 chỗ:
+// tự phanh khi mất lệnh lặp lại, và KHÔNG BAO GIỜ mở khóa FAULT: mất mạng lúc ống
+// lướt qua Thủy tinh không phải là người xác nhận dây thẳng. Mở khóa bằng mo_khoa.py.
+static void doRemoteJog(int dir) {
+    motionJogStart(dir);
+    pushResponse("JOG_START", dir);
+    const uint32_t t0 = millis();
+    bool limit = false, stopped = false;
+    while (remoteJogHeld() == dir) {
+        stopped = stopPressed();
+        limit   = millis() - t0 >= MOTOR_JOG_MAX_MS;
+        if (stopped || limit) break;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    motionJogStop();
+    pushResponse("JOG_DONE", limit);
+    // Bị DỪNG / chạm trần thì phải thả phím hẳn rồi mới được quay tiếp.
+    if (stopped || limit)
+        while (remoteJogHeld() != JOG_NONE) vTaskDelay(pdMS_TO_TICKS(MANUAL_POLL_MS));
+}
+
 // Gọi khi Core 1 rảnh. DỪNG ưu tiên hơn jog; bấm cả hai nút quay = bỏ qua.
 static void pollManualButtons() {
     const bool cw  = btnHeld(btnCw);
     const bool ccw = btnHeld(btnCcw);
-    if (btnHeld(btnStop) || cw == ccw) return;
+    if (stopPressed()) return;
+    if (!cw && !ccw) {                      // nút tại máy ưu tiên hơn lệnh từ Pi
+        const int dir = remoteJogHeld();
+        if (dir != JOG_NONE) doRemoteJog(dir);
+        return;
+    }
+    if (cw == ccw) return;
     doJog(cw ? MOTOR_DIR_CW : MOTOR_DIR_CCW, cw ? btnCw : btnCcw);
 }
 
@@ -159,6 +226,7 @@ void taskRealtime(void* pvParameters) {
             else if (strcmp(cmd.cmd, "ROTATE")    == 0) doRotate(cmd.param);
             else if (strcmp(cmd.cmd, "DISCHARGE") == 0) doDischarge();
             else if (strcmp(cmd.cmd, "HOME")      == 0) doGoHome();
+            else if (strcmp(cmd.cmd, "UNLOCK")    == 0) doUnlock();
             else                                        pushResponse("ERROR", ERR_INVALID_CMD);
         } else {
             pollManualButtons();

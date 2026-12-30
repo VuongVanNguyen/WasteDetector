@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include "config.h"
+#include "motion.h"
 #include "tasks.h"
 
 // HC-SR04
@@ -48,8 +49,22 @@ static void sendResponse(const Response_t& resp) {
         doc["seq"]      = resp.param;
     else if (strcmp(resp.event, "ROTATE_DONE") == 0 || strcmp(resp.event, "READY") == 0)
         doc["position"] = resp.param;
+    else if (strcmp(resp.event, "JOG_START") == 0)
+        doc["dir"]      = resp.param == MOTOR_DIR_CW ? "CW" : "CCW";
+    else if (strcmp(resp.event, "JOG_DONE") == 0)
+        doc["limit"]    = resp.param != 0;      // true = chạm trần MOTOR_JOG_MAX_MS
     else if (strcmp(resp.event, "ERROR") == 0)
         doc["code"]     = errorCodeName(resp.param);
+    else if (strcmp(resp.event, "IR_STATUS") == 0) {
+        doc["fault"] = (resp.param & 1) != 0;
+        JsonArray covered = doc["covered"].to<JsonArray>();
+        JsonArray dead    = doc["dead"].to<JsonArray>();
+        for (int t = WASTE_PLASTIC; t <= WASTE_METAL; t++) {
+            if (resp.param & (1 << t))       covered.add(t);
+            if (resp.param & (1 << (t + 8))) dead.add(t);
+        }
+        if (const char* why = motionLastFaultReason()) doc["why"] = why;
+    }
     serializeJson(doc, UART_PI);
     UART_PI.print('\n');
 }
@@ -105,6 +120,17 @@ void taskComms(void* pvParameters) {
                 // HOME: lối khôi phục cho Pi — ép ống về HOME (ngăn Thủy tinh) mà không
                 // cần một chu kỳ đầy đủ. KHÔNG gỡ được chốt FAULT — cái đó cần người.
                 else if (strcmp(cmd, "HOME")      == 0) forwardCmd("HOME", 0);
+                // UNLOCK: người vận hành xác nhận dây thẳng + ống ở Thủy tinh (mo_khoa.py).
+                // Pi KHÔNG BAO GIỜ được tự gửi lệnh này.
+                else if (strcmp(cmd, "UNLOCK")    == 0) forwardCmd("UNLOCK", 0);
+                // Quay tay từ Pi: phải gửi LẶP LẠI để giữ quay (JOG_REMOTE_TIMEOUT_MS).
+                // Thiếu/sai "dir" = dừng.
+                else if (strcmp(cmd, "JOG")       == 0) {
+                    const char* dir = doc["dir"] | "";
+                    remoteJogRequest(strcmp(dir, "CW")  == 0 ? MOTOR_DIR_CW
+                                   : strcmp(dir, "CCW") == 0 ? MOTOR_DIR_CCW : JOG_NONE);
+                }
+                else if (strcmp(cmd, "STOP")      == 0) remoteStopRequest();
                 else if (strcmp(cmd, "PING")      == 0) sendEvent("ALIVE");
 
             } else if (ch != '\r') {
