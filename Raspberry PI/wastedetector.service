@@ -29,9 +29,9 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart="/home/__USER__/WasteDetector/Raspberry PI/.venv/bin/python" "/home/__USER__/WasteDetector/Raspberry PI/main_controller.py"
 Restart=on-failure
 RestartSec=5
-# SIGTERM → main_controller đóng camera/LED/serial rồi thoát
+# SIGTERM → main_controller chờ chu kỳ đang chạy (_SHUTDOWN_WAIT_S = 60s), đóng camera/LED/serial rồi thoát
 KillSignal=SIGTERM
-TimeoutStopSec=10
+TimeoutStopSec=75
 
 [Install]
 WantedBy=multi-user.target

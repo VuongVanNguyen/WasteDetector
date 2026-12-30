@@ -35,6 +35,9 @@ GIAO THỨC (đồng bộ với CLAUDE.md)
     {"cmd": "KNOCK", "count": 3}
     {"cmd": "ROTATE", "target": 1..4}
     {"cmd": "DISCHARGE"}
+    {"cmd": "UNLOCK"}                  (chỉ mo_khoa.py, có người xác nhận)
+    {"cmd": "JOG", "dir": "CW|CCW|"}   (chỉ dieu_khien_motor.py, gửi lặp để giữ quay)
+    {"cmd": "STOP"}                    (chỉ dieu_khien_motor.py)
 
   ESP32 → Pi (event):
     {"event": "ALIVE"}
@@ -42,6 +45,7 @@ GIAO THỨC (đồng bộ với CLAUDE.md)
     {"event": "KNOCK_DONE", "seq": 1..count}
     {"event": "ROTATE_DONE", "position": 1..4}
     {"event": "DISCHARGE_DONE"}
+    {"event": "IR_STATUS", "fault": true, "covered": [2], "dead": [], "why": "..."}
     {"event": "ERROR", "code": "<MOTOR_TIMEOUT|INVALID_CMD|...>"}
 
 
@@ -316,6 +320,25 @@ class ESP32Comm:
     def send_discharge(self):
         """Ra lệnh mở cửa đáy xả vật thể."""
         self._send({"cmd": "DISCHARGE"})
+
+    def send_unlock(self):
+        """Gỡ chốt MOTION_FAULT. CHỈ gọi khi có người vừa xác nhận dây thẳng
+        (mo_khoa.py) — không bao giờ gọi tự động."""
+        self._send({"cmd": "UNLOCK"})
+
+    def send_home(self):
+        """Đưa ống về HOME (Thủy tinh)."""
+        self._send({"cmd": "HOME"})
+
+    def send_jog(self, direction: str | None):
+        """Quay tay "CW"/"CCW", None = dừng. Phải gọi lặp lại (≤ 0.2s/lần) để giữ quay:
+        ESP32 tự phanh sau 0.5s im lặng. CHỈ cho dieu_khien_motor.py — jog bỏ qua IR
+        và trần xoắn dây, main_controller không được gọi."""
+        self._send({"cmd": "JOG", "dir": direction or ""})
+
+    def send_stop(self):
+        """Phanh motor, hủy lệnh quay đang chạy (như nút DỪNG)."""
+        self._send({"cmd": "STOP"})
 
     # ------------------------------------------------------------------
     # Internal helpers

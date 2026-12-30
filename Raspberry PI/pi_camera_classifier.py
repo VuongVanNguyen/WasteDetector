@@ -30,7 +30,7 @@ LUỒNG 1 LẦN classify()
      gọi, tức chắc chắn trọn dưới LED → tắt LED → stop camera.
      Không stream liên tục giữa các chu kỳ (tiết kiệm CPU/nhiệt cho Pi 4).
      Frame đen / lỗi → chụp lại, tối đa CAMERA_CAPTURE_RETRIES lần.
-  2. Cắt ROI (camera_roi.json) — vùng lòng ống, bỏ thành ống/nền.
+  2. (ĐANG TẮT — USE_ROI / USE_MASK) che ngoài ống + cắt ROI. Tắt = dùng cả khung gốc.
   3. Model: resize cạnh ngắn 224 → cắt giữa → softmax 5 lớp (timeout 2s).
   4. Gộp 5 lớp → 4 mã, trả (waste_type, confidence ∈ [0,1]).
   LED chỉ sáng ở bước 1 (kể cả retry), KHÔNG trong lúc inference.
@@ -58,6 +58,8 @@ phơi sáng một cách khả chuyển, nên luôn chờ CAMERA_AUTO_SETTLE_S.
 
 ROI — camera_roi.json (cùng thư mục file này)
 ---------------------------------------------
+ĐANG TẮT: góc camera mới dùng thẳng khung gốc. Bật lại bằng USE_ROI (và USE_MASK cho
+camera_mask.json) ở đầu phần code; phải vẽ lại theo góc mới trước khi bật.
   {"x": int, "y": int, "w": int, "h": int, "frame_w": int, "frame_h": int}
 frame_w/frame_h = kích thước khung lúc vẽ ROI; đổi CAMERA_RESOLUTION thì ROI
 tự co giãn theo. Chưa có file → dùng cả khung (log warning). Nên vẽ ROI
@@ -72,9 +74,12 @@ TEST ĐỘC LẬP — python3 pi_camera_classifier.py [mode]
   1 <ảnh.jpg>   phân loại 1 file ảnh có sẵn (không cần camera — máy dev).
   2             vẽ ROI bằng chuột → camera_roi.json (không có màn hình
                 thì lưu roi_frame.jpg và nhập số tay).
-  3             thu dataset: Enter = chụp, q = thoát. Ảnh cắt ROI vào
-                dataset/<LỚP>/, khung đầy đủ vào dataset_raw/<LỚP>/ (để vẽ
-                lại ROI sau này mà không phải chụp lại).
+  3             thu dataset. Ảnh cắt ROI vào dataset/<LỚP>/, khung đầy đủ vào
+                dataset_raw/<LỚP>/ (để vẽ lại ROI sau này mà không phải chụp lại).
+                Ở dấu nhắc: Enter = 1 ảnh; một SỐ N = chụp liên tiếp N ảnh (tự
+                chụp, bạn chỉ việc xoay/lộn vật; Ctrl+C = dừng đợt); `t <tên>` =
+                gán thẻ vật vào tên file (vd `t chai1_nap_tren`), `t` = bỏ thẻ;
+                q = thoát. Thẻ giúp tách train/val theo VẬT sau này.
   4             đo phơi sáng dưới LED (cần picamera2, đặt 1 vật trong ống)
                 → in giá trị để dán vào pi_config.
 
@@ -92,12 +97,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import time
 
 import cv2
 import numpy as np
 
+import camera_mask
 from pi_config import (
     WASTE_NONE, WASTE_PLASTIC, WASTE_GLASS, WASTE_PAPER, WASTE_METAL, WASTE_NAMES,
     CAMERA_BACKEND, CAMERA_ID, CAMERA_RESOLUTION,
@@ -116,10 +123,20 @@ except ImportError:  # máy dev không phải Pi
 
 # Cùng thư mục với file này — không phụ thuộc cwd khi autostart từ rc.local.
 _HERE = os.path.dirname(os.path.abspath(__file__))
+# False = bỏ qua camera_roi.json / camera_mask.json dù file vẫn còn (cả hai vẽ theo góc
+# camera CŨ). Muốn bật lại: vẽ lại theo góc mới (Mode 2 / mask_tool.py) rồi đổi thành True.
+# Đổi hai cờ này là ảnh model thấy đổi theo → phải train lại bằng ảnh cùng kiểu.
+USE_ROI = False
+USE_MASK = False
 ROI_FILE = os.path.join(_HERE, "camera_roi.json")
+MASK_FILE = os.path.join(_HERE, "camera_mask.json")   # không có file = không che (như trước)
 MODEL_DIR = os.path.join(_HERE, CAMERA_MODEL_DIR)
 DATASET_DIR = os.path.join(_HERE, "dataset")
 DATASET_RAW_DIR = os.path.join(_HERE, "dataset_raw")
+DATASET_BURST_DELAY_S = 3.0      # Mode 3, chụp liên tiếp: chờ bấy nhiêu giây trước ảnh đầu để bạn đặt vật
+DATASET_BURST_INTERVAL_S = 5.0   # khoảng cách giữa các ảnh. ~1.5s là thời gian chụp (AE chưa khóa), phần còn
+                                 # lại (~3.5s) là lúc bạn đổi tư thế vật — rút tay ra trước khi ảnh kế tiếp chụp
+DATASET_BURST_MAX = 200          # trần số ảnh cho một lệnh chụp liên tiếp
 
 # Thứ tự cố định để log/hiển thị — cũng là thứ tự phá hòa khi argmax.
 _WASTE_TYPES = (WASTE_PLASTIC, WASTE_GLASS, WASTE_PAPER, WASTE_METAL)
@@ -197,6 +214,19 @@ def save_roi(roi: dict, frame_shape, path: str = ROI_FILE):
         json.dump(data, f, indent=2)
 
 
+def load_tube_mask(path: str = MASK_FILE) -> dict | None:
+    """Đọc camera_mask.json (vẽ bằng mask_tool.py). Không có / hỏng → None (không che)."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        mask = camera_mask.load_mask(path)
+        log.info("[Camera] Bật che ngoài ống (%s)", os.path.basename(path))
+        return mask
+    except Exception as e:
+        log.error("[Camera] %s hỏng (%s) — KHÔNG che, model train bằng ảnh che sẽ đoán sai", path, e)
+        return None
+
+
 class CameraClassifier:
     """Chụp ảnh trong ống + phân loại bằng YOLO26n-cls. Tạo đúng 1 instance."""
 
@@ -208,7 +238,10 @@ class CameraClassifier:
         self._capture_controls = {}   # controls picamera2 lúc chụp — Mode 4 khôi phục lại
         self._model = None
         self._class_to_waste: list[int] = []   # chỉ số lớp model → WASTE_*
-        self._roi = load_roi()
+        self._roi = load_roi() if USE_ROI else None
+        self._mask = load_tube_mask() if USE_MASK else None
+        if self._roi is None and self._mask is None:
+            log.info("[Camera] Dùng thẳng khung gốc (không ROI, không che)")
         self._roi_warned = False
 
         if open_camera:
@@ -376,8 +409,23 @@ class CameraClassifier:
     # Tiền xử lý + phân loại
     # ------------------------------------------------------------------
 
+    def _hide_outside_tube(self, frame: np.ndarray) -> np.ndarray:
+        """Căn ống + tô xám ngoài ống, đúng như ảnh train. Lỗi → trả khung gốc."""
+        if self._mask is None:
+            return frame
+        try:
+            aligned, _, _, score = camera_mask.align(frame, self._mask)
+            if score < camera_mask.MIN_ALIGN_SCORE:
+                log.warning("[Camera] Không tìm thấy núm mốc trên ống (điểm %.2f) — che theo vị trí chuẩn", score)
+            return camera_mask.fill_outside(aligned, self._mask["points"])
+        except Exception as e:
+            log.error("[Camera] Che ngoài ống lỗi (%s) — dùng ảnh chưa che", e)
+            return frame
+
     def crop_roi(self, frame: np.ndarray) -> np.ndarray:
-        """Cắt vùng lòng ống. Không có ROI / ROI lệch khung → trả cả khung."""
+        """Che ngoài ống (nếu có camera_mask.json) rồi cắt vùng lòng ống.
+        Không có ROI / ROI lệch khung → trả cả khung."""
+        frame = self._hide_outside_tube(frame)
         if self._roi is None:
             return frame
         fh, fw = frame.shape[:2]
@@ -549,7 +597,10 @@ def _mode_classify(image_path: str | None):
         out = os.path.join(_HERE, "camera_last.jpg")
         cv2.imwrite(out, r["roi_image"])
         _print_result(r)
-        print(f"Ảnh model thấy (sau ROI): {out}")
+        print(f"Ảnh đưa vào model: {out}")
+        h, w = r["roi_image"].shape[:2]
+        if w != h:
+            print(f"  (ảnh {w}x{h}: model chỉ nhìn ô vuông {min(w, h)}x{min(w, h)} ở GIỮA — vật phải nằm trong đó)")
     finally:
         clf.close()
 
@@ -592,6 +643,8 @@ def _mode_roi():
         return
     save_roi(roi, frame.shape)
     print(f"Đã lưu {ROI_FILE}: {roi} (khung {fw}x{fh})")
+    if not USE_ROI:
+        print("⚠️ ROI đang TẮT (USE_ROI = False trong pi_camera_classifier.py) — chưa có tác dụng.")
     if abs(roi["w"] - roi["h"]) > 0.1 * max(roi["w"], roi["h"]):
         print("⚠️ ROI không vuông — model sẽ cắt giữa, mất phần dư ở cạnh dài.")
 
@@ -613,16 +666,24 @@ def _mode_dataset():
         raw_dir = os.path.join(DATASET_RAW_DIR, cls)
         os.makedirs(out_dir, exist_ok=True)
         os.makedirs(raw_dir, exist_ok=True)
-        print(f"Lưu vào {out_dir}. Đặt vật vào ống; Enter = chụp, q = thoát. "
-              "Đổi tư thế vật sau MỖI lần chụp.")
+        print(f"Lưu vào {out_dir}. Đặt vật vào ống rồi nhập lệnh:\n"
+              "  Enter     chụp 1 ảnh\n"
+              f"  <số N>    chụp liên tiếp N ảnh, mỗi ~{DATASET_BURST_INTERVAL_S:.0f}s, bắt đầu sau "
+              f"{DATASET_BURST_DELAY_S:.0f}s — xoay/lộn vật giữa các ảnh. Ctrl+C = dừng đợt\n"
+              "  t <tên>   gán thẻ vật vào tên file (vd `t chai1_nap_tren`); `t` = bỏ thẻ\n"
+              "  q         thoát")
+        tag = ""
         n = 0
-        while input(f"[{cls} #{n + 1}] ").strip().lower() != "q":
+
+        def shoot() -> bool:
+            """Chụp + lưu 1 ảnh. True nếu lưu được."""
+            nonlocal n
             try:
                 frame = clf.capture_frame()
             except RuntimeError as e:
                 print(f"Chụp lỗi: {e}")
-                continue
-            name = f"{cls}_{time.strftime('%Y%m%d_%H%M%S')}_{n:04d}.jpg"
+                return False
+            name = f"{cls}_{tag + '_' if tag else ''}{time.strftime('%Y%m%d_%H%M%S')}_{n:04d}.jpg"
             cv2.imwrite(os.path.join(out_dir, name), clf.crop_roi(frame), [cv2.IMWRITE_JPEG_QUALITY, 95])
             cv2.imwrite(os.path.join(raw_dir, name), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
             n += 1
@@ -634,6 +695,40 @@ def _mode_dataset():
                 except Exception as e:
                     msg += f" — model lỗi: {e}"
             print(msg)
+            return True
+
+        while True:
+            line = input(f"[{cls}{'/' + tag if tag else ''} #{n + 1}] ").strip()
+            low = line.lower()
+            if low == "q":
+                break
+            if low == "t" or low.startswith("t "):
+                tag = re.sub(r"[^A-Za-z0-9_-]", "", line[1:].strip())
+                print(f"  thẻ vật: {tag or '(không)'}")
+                continue
+            if line == "":
+                count = 1
+            elif line.isdigit() and int(line) > 0:
+                count = min(int(line), DATASET_BURST_MAX)
+            else:
+                print("  Lệnh không hiểu: Enter / số N / t <tên> / q")
+                continue
+
+            if count == 1:
+                shoot()
+                continue
+            print(f"  Chụp {count} ảnh — bắt đầu sau {DATASET_BURST_DELAY_S:.0f}s...")
+            saved = 0
+            try:
+                time.sleep(DATASET_BURST_DELAY_S)
+                for i in range(count):
+                    t0 = time.monotonic()
+                    saved += shoot()
+                    if i < count - 1:
+                        time.sleep(max(0.0, DATASET_BURST_INTERVAL_S - (time.monotonic() - t0)))
+            except KeyboardInterrupt:
+                print("\n  Dừng đợt.")
+            print(f"  Đợt xong: {saved} ảnh (tổng lớp {cls} phiên này: {n}).")
         print(f"Xong: {n} ảnh lớp {cls}.")
     finally:
         clf.close()

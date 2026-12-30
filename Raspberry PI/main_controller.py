@@ -103,7 +103,7 @@ RÀNG BUỘC
   phải sau — event có thể về trước khi worker kịp clear.
 - Exception trong 1 chu kỳ không được giết worker (_worker_loop đã bọc
   try/except); nhưng nhánh except phải abort_sequence().
-- _shutdown(): abort_sequence(), camera_classifier.close(), esp32.disconnect().
+- _shutdown(): chờ chu kỳ đang chạy (tối đa _SHUTDOWN_WAIT_S), abort_sequence(), camera_classifier.close(), esp32.disconnect().
 
 
 Chạy:
@@ -134,6 +134,10 @@ log = logging.getLogger("main")
 # Chờ KNOCK_DONE cuối: cả chuỗi gõ + đuôi thu âm + ~1s biên UART (spec bước 2d)
 _KNOCK_TIMEOUT_S = KNOCK_COUNT * KNOCK_INTERVAL_S + AUDIO_SEQUENCE_MARGIN_S + 1.0
 _FALLBACK_ALERT_STREAK = 2   # FALLBACK liên tiếp từ lần này → cảnh báo kiểm tra mic/camera
+
+# Khi tắt: chờ chu kỳ đang chạy xong để vật không nằm lại trong ống.
+# TimeoutStopSec trong wastedetector.service phải LỚN HƠN số này.
+_SHUTDOWN_WAIT_S = 60.0
 
 # Bảo trì đường truyền — chỉ chạy lúc worker RẢNH (không có chu kỳ nào đang chạy)
 _HEARTBEAT_S = 30.0          # chu kỳ PING ESP32 + kiểm tra nguồn Pi khi rảnh
@@ -421,7 +425,14 @@ class WasteDetectorSystem:
     def _shutdown(self):
         self._running = False
         if self._worker is not None:
-            self._worker.join(timeout=2.0)   # chu kỳ đang chạy dở thì không chờ hết
+            log.info("[System] Đang tắt — chờ chu kỳ đang chạy (nếu có), tối đa %.0fs. "
+                     "Ctrl+C lần nữa để thoát ngay.", _SHUTDOWN_WAIT_S)
+            try:
+                self._worker.join(timeout=_SHUTDOWN_WAIT_S)
+            except KeyboardInterrupt:
+                pass
+            if self._worker.is_alive():
+                log.warning("[System] Thoát khi chu kỳ chưa xong — vật có thể còn trong ống")
         for name, fn in (("audio", self.audio.abort_sequence),
                          ("camera", self.camera_classifier.close),
                          ("esp32", self.esp32.disconnect)):
