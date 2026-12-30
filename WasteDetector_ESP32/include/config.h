@@ -95,7 +95,7 @@
 #define MOTOR_BRAKE_MS          80      // thời gian GIỮ phanh chủ động
                                         // DRV8871: phanh = CẢ HAI chân ở duty max.
                                         // Cả hai ở 0 là THẢ TRÔI, không phải phanh.
-#define MOTOR_ARRIVE_DELAY_LONG_MS 750// Như MOTOR_ARRIVE_DELAY_MS nhưng cho Kim loại,
+#define MOTOR_ARRIVE_DELAY_LONG_MS 500 // Như MOTOR_ARRIVE_DELAY_MS nhưng cho Kim loại,
                                         // Thủy tinh, Nhựa (cột arriveMs của STATION[]
                                         // trong motion.cpp). Riêng Giấy dùng
                                         // MOTOR_ARRIVE_DELAY_MS bên dưới.
@@ -105,12 +105,22 @@
 #define MOTOR_ARRIVE_DELAY_MS   500     // Delay của ngăn GIẤY. TỚI ĐÍCH: sau cạnh IR của ngăn đích, motor chạy
                                         // thêm TỐI ĐA ngần này ms rồi mới phanh — nhưng
                                         // chỉ khi chân IR của chính ngăn đó VẪN báo có
-                                        // vật; vừa ra khỏi tấm phản quang là phanh ngay.
+                                        // vật; ra khỏi tấm phản quang là phanh rồi quay
+                                        // ngược tìm lại (MOTOR_BACK_SEEK_MS).
                                         // 0 = phanh ngay trên cạnh (hành vi cũ). Chỉ áp
                                         // cho lần dừng tại đích của lệnh quay, KHÔNG áp
                                         // cho dò vị trí, lùi kiểm chứng, canh giờ.
                                         // Đổi giá trị này là đổi điểm dừng: tấm phản
                                         // quang phải đủ rộng, và θ_lag phải đo lại.
+#define MOTOR_BACK_SEEK_MS      500     // Mất IR đích trong lúc chạy thêm ở trên → phanh,
+                                        // quay ngược TỐI ĐA ngần này ms để tìm lại tấm
+                                        // phản quang (gồm cả lúc motor ì + độ rơ trục).
+                                        // Thấy lại thì chạy thêm MOTOR_BACK_PASS_PCT rồi phanh;
+                                        // không thấy → báo lỗi, không xả. Serial [LUI].
+#define MOTOR_BACK_PASS_PCT     67      // % thời gian vừa đi qua tấm phản quang được chạy
+                                        // thêm sau khi thấy lại nó. 50 = giữa tấm; để 2/3
+                                        // bù độ rơ (trục trên quay một đoạn trục dưới mới
+                                        // theo). Gần 100 = lại lố ra mép bên kia.
 #define MOTOR_DEADTIME_MS       150     // chờ rotor đứng hẳn TRƯỚC khi đảo chiều.
                                         // Đảo chiều lúc đang quay: back-EMF cộng vào
                                         // nguồn 12V => dòng đỉnh vài A, sụt rail chung,

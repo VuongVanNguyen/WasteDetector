@@ -411,11 +411,14 @@ static void abortStop() {
     Serial.printf("[DUNG KHAN] Da phanh. Vi tri: %s\n", stName(curIdx));
 }
 
+// Gặp cạnh của một cảm biến không phải station kế tiếp. Motor đã phanh.
+static bool sequenceError(int got, int want, int dir);
+
 // Tới đích: chạy thêm tối đa MOTOR_ARRIVE_DELAY_MS rồi phanh — chỉ khi IR của
 // chính đích `to` vẫn báo CÓ VẬT. Ra khỏi tấm phản quang (hoặc IR rung) là phanh
-// ngay: thà dừng sớm như cũ còn hơn chạy tiếp mà không còn bằng chứng ống ở đó.
-// false = bị dừng khẩn giữa chừng (đã phanh + đồng bộ lại), caller trả MV_FAIL.
-static bool arriveBrake(int to) {
+// ngay, chờ đứng rồi đọc lại; vẫn không thấy thì quay ngược MỘT lần tìm lại tấm.
+// false = dừng khẩn / không tìm lại được (đã phanh + đồng bộ lại), caller trả MV_FAIL.
+static bool arriveBrake(int to, int dir) {
     const uint32_t maxMs = (uint32_t)STATION[to].arriveMs;
     const uint32_t t0 = millis();
     uint32_t extra = 0;
@@ -428,7 +431,45 @@ static bool arriveBrake(int to) {
         Serial.printf("  [DEN] %s: chay them %ums/%ums truoc khi phanh%s\n", stName(to), (unsigned)extra,
                       (unsigned)maxMs, extra < maxMs ? " (IR het bao co vat — phanh som)" : "");
     motorBrake();
-    return true;
+    if (extra >= maxMs) return true;
+
+    // irMask(true): đích có thể đang mang dấu "chết", caller gỡ dấu SAU hàm này.
+    vTaskDelay(pdMS_TO_TICKS(MOTOR_SETTLE_MS));
+    if (irMask(true) & (1u << to)) return true;      // IR chỉ chớp, ống vẫn trên tấm
+
+    // Thấy lại tấm thì chạy thêm MOTOR_BACK_PASS_PCT % thời gian vừa đi qua nó (extra)
+    // → dừng trong lòng tấm. Chạy thêm đủ arriveMs thì lại lố ra mép bên kia: tấm vốn hẹp hơn ngần đó.
+    // KHÔNG ghi NVS: gợi ý "đang đi tới đích" của lệnh gốc vẫn đúng nếu mất điện lúc này.
+    const int rev = dirOpp(dir);
+    const uint32_t passMs = extra * MOTOR_BACK_PASS_PCT / 100u;
+    Serial.printf("  [LUI] Mat IR %s — quay nguoc %s toi da %ums de tim lai.\n",
+                  stName(to), dirName(rev), (unsigned)MOTOR_BACK_SEEK_MS);
+    waitDeadtime();
+    uint32_t seen = evtHead;
+    motorGo(rev);
+    uint32_t refUs = nowUs(), limitMs = MOTOR_BACK_SEEK_MS, tE;
+    int ignoreIdx = IDX_NONE;
+    for (;;) {
+        int e = waitEdge(seen, refUs, limitMs * 1000u, ignoreIdx, tE);
+        if (e == W_ABORT)   { abortStop(); return false; }
+        if (e == W_TIMEOUT) break;
+        if (e == to) {
+            Serial.printf("  [LUI] Thay lai %s sau %ums, chay them %ums roi phanh.\n",
+                          stName(to), (unsigned)((tE - refUs) / 1000u), (unsigned)passMs);
+            ignoreIdx = to; refUs = tE; limitMs = passMs;
+            continue;
+        }
+        if (isDead(e)) continue;
+        motorBrake();
+        return sequenceError(e, to, rev);
+    }
+    motorBrake();
+    vTaskDelay(pdMS_TO_TICKS(MOTOR_SETTLE_MS));
+    if (irMask(true) & (1u << to)) return true;
+    resync();
+    printIrDump();
+    noteFailure("mat cam bien dich, da quay nguoc ma khong dung lai duoc tren tam phan quang", false);
+    return false;
 }
 
 // Có phải cặp "đi về đầu mút này mà lại thấy đầu mút kia" — tức đã vòng qua
@@ -627,7 +668,7 @@ static MoveResult runMove(int from, int to) {
                 if (e == W_ABORT)   { abortStop(); return MV_FAIL; }
                 if (e == W_TIMEOUT) break;
                 if (e == nxt) {                      // IR "chết" lại lên cạnh đúng chỗ
-                    if (!arriveBrake(nxt)) return MV_FAIL;
+                    if (!arriveBrake(nxt, dir)) return MV_FAIL;
                     reviveSensor(nxt);
                     return finishAt(to, dir, false) ? MV_OK : MV_FAIL;
                 }
@@ -683,7 +724,7 @@ static MoveResult runMove(int from, int to) {
                     if (refIsStart) learn(nv.tFirst[ds], ms, "tFirst");
                     else            learn(nv.tMid[ds],   ms, "tMid");
                 }
-                if (nxt == to && !arriveBrake(nxt)) return MV_FAIL;   // phanh TRƯỚC, kiểm tra sau
+                if (nxt == to && !arriveBrake(nxt, dir)) return MV_FAIL;   // phanh TRƯỚC, kiểm tra sau
                 // (4c) Cảm biến xuất phát vẫn báo CÓ VẬT khi đã tới station kế → kẹt mức thấp.
                 if (refIsStart && startCovered && coveredNow(from)) {
                     if (!markDead(from, "van bao CO VAT khi ong da quay sang ngan ke (ket muc thap)")) {
@@ -701,7 +742,7 @@ static MoveResult runMove(int from, int to) {
                               stName(e), (unsigned)((tE - refUs) / 1000u));
                 cur = e; refUs = tE; refIsStart = false; refReal = true;
                 if (cur == to) {
-                    if (!arriveBrake(cur)) return MV_FAIL;
+                    if (!arriveBrake(cur, dir)) return MV_FAIL;
                     return finishAt(to, dir, false) ? MV_OK : MV_FAIL;
                 }
                 break;
